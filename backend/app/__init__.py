@@ -1,0 +1,1 @@
+﻿"""SingLab backend application package."""
