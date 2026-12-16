@@ -1,4 +1,6 @@
-﻿from pydantic import BaseModel, ConfigDict, Field
+﻿from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ProjectCreate(BaseModel):
@@ -16,8 +18,11 @@ class ProjectOut(BaseModel):
     id: str
     name: str
     description: str
+    status: str
     created_at: str
     updated_at: str
+    expires_at: str | None = None
+    cover_url: str | None = None
 
 
 class AssetOut(BaseModel):
@@ -31,7 +36,8 @@ class AssetOut(BaseModel):
     sample_rate: int | None = None
     channels: int | None = None
     created_at: str
-    audio_url: str
+    data_url: str
+    meta: dict | None = None
 
 
 class JobOut(BaseModel):
@@ -40,18 +46,53 @@ class JobOut(BaseModel):
     kind: str
     status: str
     progress: float
+    message: str | None = None
     error: str | None = None
     result: dict | None = None
+    compute_seconds: float | None = None
     created_at: str
     updated_at: str
 
 
-class MixTrack(BaseModel):
-    asset_id: str
-    gain: float = Field(default=1.0, ge=0.0, le=8.0)
-    offset_ms: int = Field(default=0, ge=0, le=600000)
+class ProjectDetail(ProjectOut):
+    assets: list[AssetOut]
+    analysis: dict | None = None
+    settings: dict
+    latest_job: JobOut | None = None
 
 
-class MixRequest(BaseModel):
-    tracks: list[MixTrack] = Field(min_length=1, max_length=32)
-    filename: str = Field(default="mix.wav", min_length=1, max_length=200)
+class ProcessSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tune_strength: float = Field(default=0.7, ge=0, le=1)
+    tune_speed: float = Field(default=0.5, ge=0, le=1)
+    timing_strength: float = Field(default=0.6, ge=0, le=1)
+    noise_reduction: float = Field(default=0.7, ge=0, le=1)
+    harmony_voices: int = Field(default=1, ge=0, le=2)
+    harmony_volume: float = Field(default=0.45, ge=0, le=1)
+    vocal_db: float = Field(default=1.0, ge=-12, le=12)
+    backing_volume: float = Field(default=1.0, ge=0, le=1.5)
+    reverb: float = Field(default=0.3, ge=0, le=1)
+    fill_sections: Literal["all", "chorus", "off"] = "all"
+    choir_voices: int = Field(default=0, ge=0, le=8)
+    choir_volume: float = Field(default=0.5, ge=0, le=1)
+    compressor: float = Field(default=0.5, ge=0, le=1)
+    warmth: float = Field(default=0.3, ge=0, le=1)
+    eq_low: float = Field(default=0.0, ge=-6, le=6)
+    eq_mid: float = Field(default=1.5, ge=-6, le=6)
+    eq_high: float = Field(default=1.5, ge=-6, le=6)
+    reverb_type: Literal["room", "plate", "hall"] = "plate"
+    delay: float = Field(default=0.0, ge=0, le=1)
+    delay_time: Literal["slap", "1/8", "1/8.", "1/4"] = "1/8"
+
+
+class SectionIn(BaseModel):
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    kind: Literal["intro", "verse", "chorus", "bridge", "instrumental", "outro"]
+    group: str | None = Field(default=None, max_length=4)
+
+
+class ArrangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sections: list[SectionIn] = Field(min_length=1, max_length=120)
+    order: list[int] = Field(min_length=1, max_length=300)

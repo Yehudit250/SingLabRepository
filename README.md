@@ -1,51 +1,142 @@
 # SingLab
 
-SingLab is a local Hebrew RTL recording and music-mixing MVP.
+אולפן מקצועי אצלך בבית. מעלים פלייבק, מקליטים, ומקבלים שיר מוכן: ניקוי, יישור לקצב, תיקון זיופים לפי הסולם והאקורדים של השיר, הרמוניות מהקול של המשתמש, מיקס וייצוא.
 
 ## Requirements
 
 - Windows 10/11
 - Python 3.11+
 - Node.js 20+
-- Microphone permission in Chrome or Edge
-- FFmpeg is optional for audio mixing/MP3 export; add its `bin` directory to `PATH`
+- Chrome or Edge with microphone permission
 
-## Start from scratch
+FFmpeg is **not** required: decoding uses libsndfile (via `soundfile`) and MP3 export uses `lameenc`.
+
+## Start
+
+Double-click `start-singlab.bat`, or manually:
 
 ```bat
 cd m:\SingLab
-py -3.11 -m venv .venv
+python -m venv .venv
 .venv\Scripts\activate
 python -m pip install -r backend\requirements.txt
-cd frontend
-npm install
-cd ..
-```
-
-Initialize/start the backend:
-
-```bat
-.venv\Scripts\activate
+set "WATCHFILES_FORCE_POLLING=true"
 python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8001
 ```
+
+On a network drive (such as `M:` mapped to `\\srv1\...`) file-change events do not arrive, so automatic reload needs polling: `WATCHFILES_FORCE_POLLING` for the server, and `server.watch.usePolling` in `vite.config.ts` for the frontend (already set).
 
 In a second terminal:
 
 ```bat
 cd m:\SingLab\frontend
+npm install
 npm run dev
 ```
 
-Open http://localhost:5173. API documentation is at http://localhost:8001/docs.
+Open http://localhost:5173. The frontend proxies the API under `/api` (set `SINGLAB_API_URL` to point the proxy elsewhere). API docs: http://localhost:8001/docs.
 
-For a single Windows launcher, run `start-singlab.bat`.
+## Architecture
+
+Light work runs in the browser (`frontend/src/audio/engine.ts`): WAV recording (AudioWorklet), level meter, room check, sync with the backing track, and preview playback.
+
+Heavy work runs on the server in a processing queue (`backend/app/worker.py`), one job at a time. Every stage is its own replaceable module in `backend/app/dsp/`:
+
+| Module | Purpose |
+| --- | --- |
+| `analysis.py` | Key, chord and tempo detection from the backing track (SingLab's own component) |
+| `quality.py` | Rejects takes that are too poor, with an explanation, instead of returning a bad result |
+| `align.py` | Latency measurement (GCC-PHAT on playback bleed, or the browser's estimate) and phrase alignment to the beat |
+| `cleanup.py` | Noise, reverb and playback-bleed reduction |
+| `pitch.py` | YIN pitch tracking, key/chord-aware correction plan (keeps vibrato), formant-preserving TD-PSOLA |
+| `harmony.py` | 1–2 harmony voices from the user's own voice, following the chords |
+| `structure.py` | Song parts (intro, verse, chorus, bridge, instrumental, outro): beat-tracked bar grid, self-similarity of 4-bar phrases |
+| `arrange.py` | Fills unrecorded verses / choruses from the recorded ones; renders shorter / longer versions on bar lines |
+| `choir.py` | Choir doubling: copies of the voice with small pitch, timing and pan differences |
+| `effects.py` | Vocal effects: phrase leveller + look-ahead compressor, warmth (analogue-style saturation + body), 3-band EQ, de-esser, reverb (room / plate / hall), tempo-synced ping-pong delay that ducks under the voice |
+| `mix.py` | Levels, panning, master |
+| `pipeline.py` | Connects everything, produces the "what we fixed / tips" report and the per-song cost |
+
+## Backing track from a full song
+
+On "שיר חדש" choose "יש לי שיר מקורי". The server runs `separate` jobs (`backend/app/dsp/separation.py`) with [Demucs](https://github.com/facebookresearch/demucs) (MIT licence, commercial use allowed):
+
+- **גבוהה**: `htdemucs`, about 1× the song length on a laptop CPU.
+- **מקסימלית**: `htdemucs_ft`, 4 fine-tuned models, cleanest result, about 4× slower.
+
+Model weights are downloaded once on first use (about 80MB for `htdemucs`, about 320MB for `htdemucs_ft`) into `~/.cache/torch/hub`.
+
+Outputs:
+- **backing**: drums, bass and other instruments, exportable as MP3/WAV.
+- **guide**: the original vocal, playable quietly in the headphones while recording.
+- **vocal_entry**: from `dsp/vocal_entry.py`, when to start singing, every entry after an instrumental break, and the beats of the intro.
+
+The recording page shows a countdown before each entry. The original song file is deleted right after separation.
+
+## Design
+
+`frontend/src/studio.css` holds the "night studio" theme, loaded after `SingLab.css`:
+- slow aurora background
+- gradient-edged glass panels
+- console-style sliders
+- LED level meter
+- REC state while recording
+- a round equaliser on the home page
+
+The Rubik font (`@fontsource-variable/rubik`, OFL licence) is bundled with the site, so no external font server is contacted. Animations switch off when the system asks for reduced motion.
+
+## Song structure, one verse + one chorus, choir
+
+- Each backing upload and separation detects the song parts (`analysis.structure`).
+- **One verse and one chorus are enough.** With `fill_sections` set to `all` (the default), or `chorus` for choruses only, processing copies the recorded verse or chorus into every silent verse or chorus of the same kind. The recording page says when you can stop.
+- **Choir**: `choir_voices` (0, 4 or 8) and `choir_volume` double the voice in place.
+- **Shorter or longer song**: the "מבנה, קיצור והארכה" page (`/project/{id}/arrange`) edits parts (rename, split on a bar line, merge) and their order (presets, duplicate, delete, move).
+  - The page previews the new version in the browser.
+  - It saves through `POST /projects/{id}/arrange` (`{sections, order}`).
+  - The untouched original is kept as `backing_original` / `guide_original`, so every edit starts from full quality.
+  - Choosing the original order restores the original file.
+  - A change in timing deletes existing takes, because they no longer line up with the music. A rename or split alone keeps them.
+  - `POST /projects/{id}/structure/detect` redetects the parts.
+
+## Vocal effects and fast re-mix
+
+The result page has an effects rack with presets (טבעי, חם ועמוק, בהיר ומודרני, אולם, וינטג׳) and these settings:
+
+| Setting | Range |
+| --- | --- |
+| `compressor` | 0..1 |
+| `warmth` | 0..1 |
+| `eq_low` / `eq_mid` / `eq_high` | dB, -6..+6, at 160 Hz / 3 kHz / 10 kHz |
+| `reverb` + `reverb_type` | 0..1; `room`, `plate` or `hall` |
+| `delay` + `delay_time` | 0..1; `slap`, `1/8`, `1/8.` or `1/4` |
+
+The EQ graph in the browser computes the same filters as the server.
+
+Every full processing run saves the processed voices, before effects, as FLAC stems (`stem-*.flac` + `stems.json`) in its render folder. When only mix settings change (effects or levels, see `pipeline.MIX_KEYS`), `POST /process` queues a `remix` job instead: about 7 seconds for a 2-minute song, against about 30 seconds for a full run. Outputs are stored as FLAC (lossless, about half the size of WAV), and the WAV export converts on the fly.
+
+If the disk is full, a job fails with a clear message and the worker keeps running. Partial output of a failed job is deleted.
+
+## Cover picture
+
+`POST /projects/{id}/cover` (JPG/PNG/WEBP, up to 5MB) and `DELETE /projects/{id}/cover`.
+- The browser crops the picture to a square and shrinks it to at most 800×800 JPEG before upload, which also drops photo metadata.
+- The picture appears on the song cards and is embedded in exported MP3 files (ID3 `APIC`), so music players show it.
+
+## Audio delivery and content filters (NetFree)
+
+Audio is never served as an audio file. `GET /assets/{id}/data` and `GET /projects/{id}/export` return `application/octet-stream`, with no audio extension in the URL and no attachment header. The browser decodes the bytes in memory, and the export download is built locally as a Blob. This stops filters such as NetFree from blocking each newly generated take as an unknown song file.
+
+## Privacy and cost control
+
+- Projects and their audio are deleted automatically `SINGLAB_RETENTION_DAYS` (default 7) days after their last update.
+- Songs are limited to `SINGLAB_MAX_SONG_SECONDS` (default 420).
+- Every processing job records its compute time. See `GET /stats/cost`.
+- Voices are never used to train models.
+
+## Group recording
+
+The result page has an invite link (`/join/{projectId}`). Each friend records over the backing track, and "עדכון התוצאה" merges all voices, each aligned separately. Browsers allow the microphone only on `localhost` or HTTPS, so friends on other computers need the site deployed over HTTPS.
 
 ## Data
 
-SQLite and uploaded audio are stored under `backend/data`. Set `SINGLAB_DATA_DIR` or `SINGLAB_CORS_ORIGINS` in the environment before startup. Demo dashboard projects are UI-only examples and are not stored in SQLite.
-
-## Feature status
-
-- Project creation, upload, recording, asset serving, SQLite, and processing jobs are implemented.
-- Audio normalization, pitch correction, key/chord estimation, AI harmony, and true synchronized browser playback require additional DSP/model integrations and are clearly experimental when shown.
-- FFmpeg enables real WAV mixing. MP3 export currently requires an implemented FFmpeg encoding step and is not claimed as working unless enabled in the backend.
+SQLite and audio are stored under `backend/data` (`SINGLAB_DATA_DIR` overrides it). The schema is migrated automatically on startup.

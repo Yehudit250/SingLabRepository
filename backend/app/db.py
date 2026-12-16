@@ -29,6 +29,12 @@ def connection():
         conn.close()
 
 
+def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def initialize_database() -> None:
     with connection() as conn:
         conn.executescript("""
@@ -66,4 +72,19 @@ def initialize_database() -> None:
             );
             CREATE INDEX IF NOT EXISTS jobs_project_idx ON jobs(project_id);
         """)
+        # Migrations for databases created by earlier versions.
+        _add_column(conn, "projects", "status", "TEXT NOT NULL DEFAULT 'draft'")
+        _add_column(conn, "projects", "analysis_json", "TEXT")
+        _add_column(conn, "projects", "settings_json", "TEXT")
+        _add_column(conn, "assets", "meta_json", "TEXT")
+        _add_column(conn, "jobs", "message", "TEXT")
+        _add_column(conn, "jobs", "settings_json", "TEXT")
+        _add_column(conn, "jobs", "compute_seconds", "REAL")
+        # Older versions stored the backing track as kind 'upload'.
+        conn.execute("UPDATE assets SET kind='backing' WHERE kind='upload'")
+        # Jobs interrupted by a server restart can never finish.
+        conn.execute("UPDATE jobs SET status='failed', error='השרת הופעל מחדש באמצע העיבוד' "
+                     "WHERE status IN ('queued','running')")
+        conn.execute("UPDATE projects SET status=CASE WHEN EXISTS (SELECT 1 FROM assets a WHERE a.project_id=projects.id "
+                     "AND a.kind='out:mix') THEN 'ready' ELSE 'recorded' END WHERE status='processing'")
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
