@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import queue
 import shutil
 import threading
@@ -11,11 +12,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import db, tracks
-from .dsp import analysis as song_analysis, audio_io, pipeline, separation, structure, vocal_entry
+from .dsp import analysis as song_analysis, audio_io, narration, pipeline, separation, structure, vocal_entry
 
 log = logging.getLogger("singlab.worker")
 _queue: "queue.Queue[tuple[str, str]]" = queue.Queue()
 _started = False
+MAX_NARRATION_SECONDS = float(os.environ.get("SINGLAB_MAX_NARRATION_SECONDS", 900))
 
 
 def now() -> str:
@@ -61,22 +63,20 @@ def _run_separate(job, rows) -> dict:
     source = rows["source"]
     if source is None:
         raise RuntimeError("לא הועלה שיר ליצירת פלייבק")
-    settings = json.loads(job["settings_json"] or "{}")
-    quality = settings.get("quality", "high")
-    _update(job["id"], progress=0.03, message="טוענים את מודל הפרדת הקולות")
+    _update(job["id"], progress=0.03, message="טוענים את השיר")
 
     def progress(p: float) -> None:
         _update(job["id"], progress=round(0.05 + 0.8 * p, 3), message="מפרידים את השירה מהנגינה")
 
-    stems = separation.separate(_asset_path(source), quality, progress)
+    stems = separation.separate(_asset_path(source), progress)
     _update(job["id"], progress=0.87, message="זיהוי סולם, אקורדים וקצב")
     backing_mono = stems["backing"].mean(axis=1)
     result = song_analysis.analyze_backing(backing_mono)
     _update(job["id"], progress=0.94, message="מחפשים מתי מתחילים לשיר")
-    result["vocal_entry"] = vocal_entry.find_entries(stems["vocals"], result["tempo"]["beats"])
+    result["vocal_entry"] = vocal_entry.find_entries(stems["words"], result["tempo"]["beats"])
     _update(job["id"], progress=0.97, message="מזהים בתים ופזמונים")
-    result["structure"] = structure.detect(backing_mono, result, stems["vocals"].mean(axis=1))
-    result["source"] = {"name": source["original_name"], "quality": quality}
+    result["structure"] = structure.detect(backing_mono, result, stems["words"])
+    result["source"] = {"name": source["original_name"], "stereo": stems["stereo"]}
 
     folder = db.STORAGE_DIR / project_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -108,6 +108,63 @@ def _run_separate(job, rows) -> dict:
     return {"analysis": result, "outputs": ids}
 
 
+def _save_outputs(project_id: str, outputs: dict, out_dir) -> dict[str, str]:
+    """Register the finished files instead of the previous ones, and delete the previous ones."""
+    stamp = now()
+    with db.connection() as conn:
+        old = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind LIKE 'out:%'", (project_id,)).fetchall()
+        conn.execute("DELETE FROM assets WHERE project_id=? AND kind LIKE 'out:%'", (project_id,))
+        out_ids = {}
+        for name, path in outputs.items():
+            asset_id = str(uuid.uuid4())
+            stored = f"{path.parent.name}/{path.name}"
+            conn.execute("""INSERT INTO assets(id,project_id,kind,original_name,stored_name,content_type,size_bytes,
+                            duration_seconds,sample_rate,channels,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                         (asset_id, project_id, f"out:{name}", f"{name}{path.suffix}", stored, _mime(path),
+                          path.stat().st_size, audio_io.duration(path), 44100, 2 if name in ("mix", "before") else 1, stamp))
+            out_ids[name] = asset_id
+    # Remove previous render folders (keep storage small: privacy + cost).
+    for row in old:
+        folder = (db.STORAGE_DIR / project_id / row["stored_name"]).parent
+        if folder.name.startswith("render-") and folder != out_dir:
+            shutil.rmtree(folder, ignore_errors=True)
+    return out_ids
+
+
+def _channels(rows) -> list[dict]:
+    """The channels that have takes, lead singers first: harmonies are built from them."""
+    channels = [{**t, "clips": []} for t in rows["tracks"]]
+    by_id = {c["id"]: c for c in channels}
+    for row in rows["recordings"]:  # oldest first: a newer take covers what it overlaps
+        clip = tracks.clip(row)
+        by_id.get(clip["track"], channels[0])["clips"].append({**clip, "path": _asset_path(row)})
+    return [c for c in channels if c["clips"]]
+
+
+def _run_narrate(job, rows) -> dict:
+    project_id = job["project_id"]
+    if not rows["recordings"]:
+        raise RuntimeError("אין עדיין הקלטה")
+    out_dir = db.STORAGE_DIR / project_id / f"render-{job['id']}"
+    with db.connection() as conn:
+        own = {r["id"]: _asset_path(r) for r in
+               conn.execute("SELECT * FROM assets WHERE project_id=? AND kind='sound'", (project_id,)).fetchall()}
+
+    def progress(p: float, message: str) -> None:
+        _update(job["id"], progress=round(0.02 + 0.96 * p, 3), message=message)
+
+    try:
+        result = narration.process(_channels(rows), json.loads(job["settings_json"] or "{}"), own, out_dir, progress,
+                                   pipeline._place_clip, MAX_NARRATION_SECONDS)
+    except Exception:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
+    out_ids = _save_outputs(project_id, result["outputs"], out_dir)
+    with db.connection() as conn:
+        conn.execute("UPDATE projects SET status='ready', updated_at=? WHERE id=?", (now(), project_id))
+    return {**result["report"], "outputs": out_ids}
+
+
 def _run_process(job, rows) -> dict:
     project_id = job["project_id"]
     backing, recordings, project = rows["backing"], rows["recordings"], rows["project"]
@@ -117,12 +174,7 @@ def _run_process(job, rows) -> dict:
         raise RuntimeError("אין עדיין הקלטה לעיבוד")
     settings = json.loads(job["settings_json"] or "{}")
     analysis = json.loads(project["analysis_json"]) if project["analysis_json"] else None
-    channels = [{**t, "clips": []} for t in rows["tracks"]]  # lead singers first: harmonies are built from them
-    by_id = {c["id"]: c for c in channels}
-    for row in recordings:  # oldest first: a newer take covers what it overlaps
-        clip = tracks.clip(row)
-        by_id.get(clip["track"], channels[0])["clips"].append({**clip, "path": _asset_path(row)})
-    channels = [c for c in channels if c["clips"]]
+    channels = _channels(rows)
     out_dir = db.STORAGE_DIR / project_id / f"render-{job['id']}"
 
     def progress(p: float, message: str) -> None:
@@ -136,26 +188,10 @@ def _run_process(job, rows) -> dict:
     except Exception:
         shutil.rmtree(out_dir, ignore_errors=True)  # a failed run leaves no half-written files behind
         raise
-    stamp = now()
+    out_ids = _save_outputs(project_id, result["outputs"], out_dir)
     with db.connection() as conn:
-        old = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind LIKE 'out:%'", (project_id,)).fetchall()
-        conn.execute("DELETE FROM assets WHERE project_id=? AND kind LIKE 'out:%'", (project_id,))
-        out_ids = {}
-        for name, path in result["outputs"].items():
-            asset_id = str(uuid.uuid4())
-            stored = f"{path.parent.name}/{path.name}"
-            conn.execute("""INSERT INTO assets(id,project_id,kind,original_name,stored_name,content_type,size_bytes,
-                            duration_seconds,sample_rate,channels,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                         (asset_id, project_id, f"out:{name}", f"{name}{path.suffix}", stored, _mime(path),
-                          path.stat().st_size, audio_io.duration(path), 44100, 2 if name in ("mix", "before") else 1, stamp))
-            out_ids[name] = asset_id
         conn.execute("UPDATE projects SET analysis_json=?, settings_json=?, status='ready', updated_at=? WHERE id=?",
-                     (json.dumps(result["analysis"]), json.dumps(result["report"]["settings"]), stamp, project_id))
-    # Remove previous render folders (keep storage small: privacy + cost).
-    for row in old:
-        folder = (db.STORAGE_DIR / project_id / row["stored_name"]).parent
-        if folder.name.startswith("render-") and folder != out_dir:
-            shutil.rmtree(folder, ignore_errors=True)
+                     (json.dumps(result["analysis"]), json.dumps(result["report"]["settings"]), now(), project_id))
     return {**result["report"], "outputs": out_ids}
 
 
@@ -223,7 +259,8 @@ def _run(job_id: str) -> None:
     start = time.perf_counter()
     rows = {"project": project, "backing": backing, "recordings": recordings, "source": source,
             "tracks": channels}
-    runners = {"analysis": _run_analysis, "separate": _run_separate, "process": _run_process, "remix": _run_remix}
+    runners = {"analysis": _run_analysis, "separate": _run_separate, "process": _run_process, "remix": _run_remix,
+               "narrate": _run_narrate}
     try:
         result = runners[job["kind"]](job, rows)
         status = "rejected" if result.get("rejected") else "completed"
@@ -233,6 +270,9 @@ def _run(job_id: str) -> None:
         log.error("job %s failed: %s", job_id, traceback.format_exc())
         _update(job_id, status="failed", error=_friendly_error(exc),
                 compute_seconds=round(time.perf_counter() - start, 2))
+        if job["kind"] == "narrate":
+            with db.connection() as conn:
+                conn.execute("UPDATE projects SET status='recorded' WHERE id=?", (job["project_id"],))
         if job["kind"] == "separate":
             with db.connection() as conn:
                 conn.execute("UPDATE projects SET status='draft' WHERE id=?", (job["project_id"],))

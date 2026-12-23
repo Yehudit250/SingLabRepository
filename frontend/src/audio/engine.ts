@@ -293,7 +293,31 @@ export function arrangeBuffer(buffer: AudioBuffer, sections: { start: number; en
 
 /** Plays `buffer` from `offset` between two song positions (all in seconds). */
 export type Segment = { buffer: AudioBuffer; start: number; end: number; offset: number }
-export type Layer = { id: string; level: number; pan?: number; segments: Segment[] }
+/** `envelope`: [song position, gain] points joined by straight lines (fades, stepping back under speech). */
+export type Layer = { id: string; level: number; pan?: number; segments: Segment[]; envelope?: [number, number][] }
+
+/** Height of a line drawn through the points. */
+export function envelopeAt(points: [number, number][], t: number): number {
+  const next = points.findIndex(([x]) => x > t)
+  if (next === 0) return points[0][1]
+  if (next < 0) return points[points.length - 1][1]
+  const [[x0, y0], [x1, y1]] = [points[next - 1], points[next]]
+  return y0 + ((t - x0) / (x1 - x0)) * (y1 - y0)
+}
+
+/** Typical loudness of the speech (or music) in a recording, without its silences. */
+export function activeLevel(buffer: AudioBuffer): number {
+  const data = buffer.getChannelData(0)
+  const step = Math.round(buffer.sampleRate * 0.05)
+  const frames: number[] = []
+  for (let i = 0; i + step <= data.length; i += step) {
+    let sum = 0
+    for (let j = i; j < i + step; j += 4) sum += data[j] * data[j]
+    frames.push(Math.sqrt(sum / (step / 4)))
+  }
+  frames.sort((a, b) => a - b)
+  return frames[Math.floor(frames.length * 0.8)] ?? 0
+}
 
 /** The segments without what falls inside start..end. */
 export function cutRange(segments: Segment[], start: number, end: number): Segment[] {
@@ -312,7 +336,7 @@ export const joinTakes = (takes: Segment[]) =>
 /** Plays all channels in sync, from any position to any position. */
 export class SongPlayer {
   private ctx = audioContext()
-  private strips = new Map<string, { gain: GainNode; pan: StereoPannerNode }>()
+  private strips = new Map<string, { gain: GainNode; pan: StereoPannerNode; shape: GainNode }>()
   private sources: AudioScheduledSourceNode[] = []
   private startedAt = 0
   private from = 0
@@ -333,8 +357,13 @@ export class SongPlayer {
       const pan = this.ctx.createStereoPanner()
       gain.gain.value = layer.level
       pan.pan.value = layer.pan ?? 0
-      gain.connect(pan).connect(this.ctx.destination)
-      this.strips.set(layer.id, { gain, pan })
+      const shape = this.ctx.createGain()
+      if (layer.envelope?.length) {
+        shape.gain.setValueAtTime(envelopeAt(layer.envelope, from), when)
+        for (const [t, value] of layer.envelope) if (t > from) shape.gain.linearRampToValueAtTime(value, when + t - from)
+      }
+      shape.connect(gain).connect(pan).connect(this.ctx.destination)
+      this.strips.set(layer.id, { gain, pan, shape })
       for (const s of layer.segments) {
         const a = Math.max(from, s.start)
         const b = Math.min(to, s.end)
@@ -343,7 +372,7 @@ export class SongPlayer {
         const early = Math.max(0, -offset) // the take began after its place in the song
         const source = this.ctx.createBufferSource()
         source.buffer = s.buffer
-        source.connect(gain)
+        source.connect(shape)
         source.start(when + a - from + early, offset + early, b - a - early)
         this.sources.push(source)
       }
@@ -383,7 +412,7 @@ export class SongPlayer {
       s.disconnect()
     }
     this.sources = []
-    this.strips.forEach(({ gain, pan }) => { gain.disconnect(); pan.disconnect() })
+    this.strips.forEach(({ gain, pan, shape }) => { shape.disconnect(); gain.disconnect(); pan.disconnect() })
     this.strips.clear()
   }
 }

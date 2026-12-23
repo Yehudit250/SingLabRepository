@@ -5,6 +5,12 @@ export const formatTime = (s: number) => `${Math.floor(s / 60)}:${String(Math.fl
 /** m:ss.t - a singer needs tenths of a second for an entry point. */
 export const formatPrecise = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`
 
+/** "1:05.3", "65.3" or "65" -> seconds; null when it is not a time. */
+export function parseTime(text: string): number | null {
+  const m = /^\s*(?:(\d+):)?(\d+(?:[.,]\d+)?)\s*$/.exec(text)
+  return m ? +(m[1] ?? 0) * 60 + +m[2].replace(',', '.') : null
+}
+
 export function entryDescription(beatsBefore?: number): string {
   if (!beatsBefore) return 'השירה מתחילה כמעט מיד'
   const bars = beatsBefore / 4

@@ -12,11 +12,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 
 from . import auth, db, tracks, worker
-from .dsp import analysis as song_analysis, arrange, audio_io, pipeline, separation, structure
-from .schemas import (ArrangeRequest, AssetOut, JobOut, ProcessSettings, ProjectCreate, ProjectDetail, ProjectOut,
-                      ProjectUpdate, TrackCreate, TrackOut, TrackUpdate)
+from .dsp import analysis as song_analysis, arrange, audio_io, narration, pipeline, sounds, structure
+from .schemas import (ArrangeRequest, AssetOut, EntryUpdate, JobOut, MakeRoom, NarrationDoc, ProcessSettings, ProjectCreate, ProjectDetail, ProjectOut,
+                      ProjectUpdate, TakeMove, TrackCreate, TrackOut, TrackUpdate, Voice)
 
 MAX_SONG_SECONDS = float(os.environ.get("SINGLAB_MAX_SONG_SECONDS", 420))
+MAX_NARRATION_SECONDS = worker.MAX_NARRATION_SECONDS
 RETENTION_DAYS = float(os.environ.get("SINGLAB_RETENTION_DAYS", 7))
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 BACKING_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg"}
@@ -48,7 +49,7 @@ def get_project(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row:
 def project_out(row: sqlite3.Row, cover_id: str | None = None) -> dict:
     return {"id": row["id"], "name": row["name"], "description": row["description"], "status": row["status"],
             "created_at": row["created_at"], "updated_at": row["updated_at"], "expires_at": expires(row["updated_at"]),
-            "cover_url": f"/assets/{cover_id}/data" if cover_id else None}
+            "cover_url": f"/assets/{cover_id}/data" if cover_id else None, "kind": row["kind"]}
 
 
 def _covers(conn: sqlite3.Connection) -> dict[str, str]:
@@ -91,9 +92,8 @@ def health() -> dict:
 
 @app.get("/config")
 def config() -> dict:
-    return {"max_song_seconds": MAX_SONG_SECONDS, "retention_days": RETENTION_DAYS,
-            "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024), "defaults": pipeline.DEFAULT_SETTINGS,
-            "separation_available": separation.available()}
+    return {"max_song_seconds": MAX_SONG_SECONDS, "max_narration_seconds": MAX_NARRATION_SECONDS, "retention_days": RETENTION_DAYS,
+            "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024), "defaults": pipeline.DEFAULT_SETTINGS}
 
 
 @app.get("/stats/cost")
@@ -112,14 +112,17 @@ def cost_stats() -> dict:
 
 # ---------- projects ----------
 
+NARRATOR = "קריין"
+
 @app.post("/projects", response_model=ProjectOut, status_code=201)
 def create_project(payload: ProjectCreate, request: Request) -> dict:
     stamp = now()
     pid = str(uuid.uuid4())
     with database() as conn:
-        conn.execute("INSERT INTO projects(id,user_id,name,description,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                     (pid, request.state.user_id, payload.name, payload.description, "draft", stamp, stamp))
-        tracks.create(conn, pid)
+        conn.execute("INSERT INTO projects(id,user_id,name,description,status,created_at,updated_at,kind) "
+                     "VALUES(?,?,?,?,?,?,?,?)",
+                     (pid, request.state.user_id, payload.name, payload.description, "draft", stamp, stamp, payload.kind))
+        tracks.create(conn, pid, label=NARRATOR if payload.kind == "narration" else "")
         return project_out(get_project(conn, pid))
 
 
@@ -143,7 +146,8 @@ def read_project(project_id: str) -> dict:
     return {**project_out(row, cover), "assets": [asset_out(a) for a in assets], "tracks": channels,
             "analysis": json.loads(row["analysis_json"]) if row["analysis_json"] else None,
             "settings": {**pipeline.DEFAULT_SETTINGS, **(json.loads(row["settings_json"]) if row["settings_json"] else {})},
-            "latest_job": job_out(job) if job else None}
+            "latest_job": job_out(job) if job else None,
+            "narration": _narration_doc(row) if row["kind"] == "narration" else None}
 
 
 @app.patch("/projects/{project_id}", response_model=ProjectOut)
@@ -172,7 +176,7 @@ def delete_project(project_id: str) -> None:
 
 async def save_upload(project_id: str, kind: str, upload: UploadFile, meta: dict | None = None) -> dict:
     extension = Path(upload.filename or "").suffix.lower()
-    if kind in ("backing", "source") and extension not in BACKING_EXTENSIONS:
+    if kind in ("backing", "source", "sound") and extension not in BACKING_EXTENSIONS:
         raise HTTPException(status_code=415, detail="יש להעלות קובץ MP3, WAV, FLAC או OGG")
     if kind == "recording":
         extension = ".wav"
@@ -193,11 +197,12 @@ async def save_upload(project_id: str, kind: str, upload: UploadFile, meta: dict
             length = audio_io.duration(destination)
         except Exception as exc:
             raise HTTPException(status_code=415, detail="לא הצלחנו לקרוא את קובץ השמע") from exc
-        limit = MAX_SONG_SECONDS + (60 if kind == "recording" else 0)
-        if length > limit:
-            raise HTTPException(status_code=413, detail=f"השיר ארוך מדי. האורך המרבי הוא {int(MAX_SONG_SECONDS // 60)} דקות")
         with database() as conn:
-            get_project(conn, project_id)
+            spoken = get_project(conn, project_id)["kind"] == "narration"
+            longest = MAX_NARRATION_SECONDS if spoken else MAX_SONG_SECONDS
+            if length > longest + (60 if kind == "recording" else 0):
+                raise HTTPException(status_code=413, detail=f"{'ההקלטה ארוכה' if spoken else 'השיר ארוך'} מדי. "
+                                                            f"האורך המרבי הוא {int(longest // 60)} דקות")
             conn.execute("""INSERT INTO assets(id,project_id,kind,original_name,stored_name,content_type,size_bytes,
                             duration_seconds,created_at,meta_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                          (asset_id, project_id, kind, upload.filename or stored_name, stored_name,
@@ -244,11 +249,8 @@ async def upload_backing(project_id: str, file: UploadFile = File(...)) -> dict:
 
 
 @app.post("/projects/{project_id}/song", response_model=JobOut, status_code=202)
-async def upload_song(project_id: str, file: UploadFile = File(...),
-                      quality: str = Form("high", pattern="^(high|max)$")) -> dict:
+async def upload_song(project_id: str, file: UploadFile = File(...)) -> dict:
     """A full song (with vocals) in; a backing track and the vocal entry points out (background job)."""
-    if not separation.available():
-        raise HTTPException(status_code=501, detail="רכיב יצירת הפלייבק אינו מותקן בשרת")
     with database() as conn:
         get_project(conn, project_id)
     asset = await save_upload(project_id, "source", file)
@@ -257,7 +259,7 @@ async def upload_song(project_id: str, file: UploadFile = File(...),
                            (project_id, asset["id"])).fetchall()
         _remove_assets(conn, old)
         touch(conn, project_id, "separating")
-        job = _create_job(conn, project_id, "separate", {"quality": quality})
+        job = _create_job(conn, project_id, "separate")
     worker.enqueue(job["id"])
     return job_out(job)
 
@@ -275,7 +277,8 @@ def _recordings(conn: sqlite3.Connection, project_id: str, track_id: str) -> lis
 def _takes_changed(conn: sqlite3.Connection, project_id: str) -> None:
     """The finished song no longer matches the takes: the next processing must be a full one."""
     left = conn.execute("SELECT 1 FROM assets WHERE project_id=? AND kind='recording'", (project_id,)).fetchone()
-    touch(conn, project_id, "recorded" if left else "backing")
+    spoken = conn.execute("SELECT 1 FROM projects WHERE id=? AND kind='narration'", (project_id,)).fetchone()
+    touch(conn, project_id, "recorded" if left else "draft" if spoken else "backing")
 
 
 async def _save_take(project_id: str, track_id: str, file: UploadFile, hint_ms: float, play_from: float,
@@ -326,9 +329,10 @@ TOO_MANY = f"אפשר לפתוח עד {tracks.MAX_TRACKS} ערוצים בשיר"
 @app.post("/projects/{project_id}/tracks", response_model=TrackOut, status_code=201)
 def create_track(project_id: str, payload: TrackCreate) -> dict:
     with database() as conn:
-        get_project(conn, project_id)
+        project = get_project(conn, project_id)
         try:
-            row = tracks.create(conn, project_id, payload.role, payload.name)
+            row = tracks.create(conn, project_id, payload.role, payload.name,
+                                label=NARRATOR if project["kind"] == "narration" else "")
         except tracks.TooManyTracks as exc:
             raise HTTPException(status_code=409, detail=TOO_MANY) from exc
         touch(conn, project_id)
@@ -344,7 +348,11 @@ def update_track(project_id: str, track_id: str, payload: TrackUpdate) -> dict:
         if changes:
             conn.execute(f"UPDATE tracks SET {', '.join(f'{k}=?' for k in changes)} WHERE id=?", (*changes.values(), track_id))
             # Volume, pan and mute only need a re-mix; role and tuning change the processed voice itself.
-            if any(k in changes and changes[k] != old[k] for k in ("role", "tune")) and _recordings(conn, project_id, track_id):
+            # A narration has no separate mixer: there every audible change needs a new file.
+            remake = ["role", "tune", "voice"]
+            if get_project(conn, project_id)["kind"] == "narration":
+                remake += ["volume", "pan", "muted"]
+            if any(k in changes and changes[k] != old[k] for k in remake) and _recordings(conn, project_id, track_id):
                 _takes_changed(conn, project_id)
             else:
                 touch(conn, project_id)
@@ -364,6 +372,123 @@ def delete_track(project_id: str, track_id: str) -> None:
         conn.execute("DELETE FROM tracks WHERE id=?", (track_id,))
         if takes:
             _takes_changed(conn, project_id)
+
+
+# ---------- narration ----------
+
+def _narration_doc(row: sqlite3.Row) -> dict:
+    return {**narration.DEFAULTS, **(json.loads(row["narration_json"]) if row["narration_json"] else {})}
+
+
+def _get_narration(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row:
+    row = get_project(conn, project_id)
+    if row["kind"] != "narration":
+        raise HTTPException(status_code=409, detail="הפרויקט הזה הוא שיר ולא קריינות")
+    return row
+
+
+@app.put("/projects/{project_id}/narration", status_code=204)
+def save_narration(project_id: str, payload: NarrationDoc) -> None:
+    """The script, the added sounds and the finishing settings."""
+    with database() as conn:
+        row = _get_narration(conn, project_id)
+        old, new = _narration_doc(row), payload.model_dump(mode="json")
+        conn.execute("UPDATE projects SET narration_json=?, updated_at=? WHERE id=?", (json.dumps(new), now(), project_id))
+        heard = set(new) - {"script", "words_per_minute"}
+        if row["status"] in ("ready", "exported") and any(old[k] != new[k] for k in heard):
+            touch(conn, project_id, "recorded")  # the finished file no longer matches
+
+
+@app.post("/projects/{project_id}/narration/shift", status_code=204)
+def make_room(project_id: str, payload: MakeRoom) -> None:
+    """Push everything that starts at a point further along, so a new take fits in between."""
+    with database() as conn:
+        row = _get_narration(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+        later = [(r, tracks.clip(r)) for r in conn.execute(
+            "SELECT * FROM assets WHERE project_id=? AND kind='recording'", (project_id,)).fetchall()]
+        later = [(r, c) for r, c in later if c["start"] >= payload.start - 0.05]
+        if any(c["end"] + payload.by > MAX_NARRATION_SECONDS for _, c in later):
+            raise HTTPException(status_code=422, detail=f"הקריינות יכולה להימשך עד {int(MAX_NARRATION_SECONDS // 60)} דקות")
+        for r, c in later:
+            meta = {**json.loads(r["meta_json"]), "start": c["start"] + payload.by, "end": c["end"] + payload.by,
+                    "play_from": c["play_from"] + payload.by}
+            conn.execute("UPDATE assets SET meta_json=? WHERE id=?", (json.dumps(meta), r["id"]))
+        doc = _narration_doc(row)
+        for cue in doc["cues"]:
+            if cue["start"] > 0 and cue["start"] >= payload.start - 0.05:
+                cue["start"] += payload.by
+        conn.execute("UPDATE projects SET narration_json=? WHERE id=?", (json.dumps(doc), project_id))
+        _takes_changed(conn, project_id)
+
+
+@app.post("/projects/{project_id}/narration/render", response_model=JobOut, status_code=202)
+def render_narration(project_id: str) -> dict:
+    with database() as conn:
+        row = _get_narration(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+        if not conn.execute("SELECT 1 FROM assets WHERE project_id=? AND kind='recording'", (project_id,)).fetchone():
+            raise HTTPException(status_code=409, detail="יש להקליט לפני יצירת הקובץ")
+        touch(conn, project_id, "processing")
+        job = _create_job(conn, project_id, "narrate", _narration_doc(row))
+    worker.enqueue(job["id"])
+    return job_out(job)
+
+
+@app.patch("/projects/{project_id}/takes/{take_id}", response_model=AssetOut)
+def move_take(project_id: str, take_id: str, payload: TakeMove) -> dict:
+    """Move a narration take along the time line (in a song a take belongs to its place in the music)."""
+    with database() as conn:
+        _get_narration(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+        row = conn.execute("SELECT * FROM assets WHERE id=? AND project_id=? AND kind='recording'",
+                           (take_id, project_id)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="ההקלטה לא נמצאה")
+        clip = tracks.clip(row)
+        by = payload.start - clip["start"]
+        if clip["end"] + by > MAX_NARRATION_SECONDS:
+            raise HTTPException(status_code=422, detail=f"הקריינות יכולה להימשך עד {int(MAX_NARRATION_SECONDS // 60)} דקות")
+        meta = {**json.loads(row["meta_json"]), "start": payload.start, "end": clip["end"] + by, "play_from": clip["play_from"] + by}
+        conn.execute("UPDATE assets SET meta_json=? WHERE id=?", (json.dumps(meta), take_id))
+        _takes_changed(conn, project_id)
+        return asset_out(find_asset(conn, take_id))
+
+
+@app.get("/projects/{project_id}/tracks/{track_id}/voice-preview")
+def voice_preview(project_id: str, track_id: str, voice: Voice) -> Response:
+    """A few seconds of the narrator's own recording in another voice character."""
+    with database() as conn:
+        _get_narration(conn, project_id)
+        get_track(conn, project_id, track_id)
+        takes = _recordings(conn, project_id, track_id)
+        if not takes:
+            raise HTTPException(status_code=409, detail="יש להקליט קודם, ואז אפשר לשמוע את הקול בסגנונות שונים")
+        clip, path = tracks.clip(takes[-1]), _asset_file(takes[-1])
+    data = audio_io.flac_bytes(narration.sample(path, clip, voice))
+    return Response(content=data, media_type="application/octet-stream", headers=OPAQUE_HEADERS)
+
+
+@app.post("/projects/{project_id}/sounds", response_model=AssetOut, status_code=201)
+async def upload_sound(project_id: str, file: UploadFile = File(...)) -> dict:
+    """The user's own music or effect."""
+    with database() as conn:
+        _get_narration(conn, project_id)
+    return await save_upload(project_id, "sound", file)
+
+
+@app.get("/sounds")
+def list_sounds() -> list[dict]:
+    return [{"key": key, "name": name, "category": category, "loops": loops, "gain": sounds.gain(category)}
+            for key, (name, category, loops) in sounds.LIBRARY.items()]
+
+
+@app.get("/sounds/{key}/data")
+def sound_data(key: str) -> Response:
+    if key not in sounds.LIBRARY:
+        raise HTTPException(status_code=404, detail="הצליל לא נמצא")
+    headers = {**OPAQUE_HEADERS, "Cache-Control": "private, max-age=86400"}
+    return Response(content=audio_io.flac_bytes(sounds.render(key)), media_type="application/octet-stream", headers=headers)
 
 
 # ---------- invited friends (no account) ----------
@@ -406,6 +531,25 @@ async def upload_friend_recording(project_id: str, file: UploadFile = File(...),
 
 
 # ---------- song structure & arrangement ----------
+
+@app.put("/projects/{project_id}/vocal-entry", status_code=204)
+def set_vocal_entry(project_id: str, payload: EntryUpdate) -> None:
+    """The user's own correction of where the singing starts."""
+    with database() as conn:
+        row = get_project(conn, project_id)
+        analysis = json.loads(row["analysis_json"]) if row["analysis_json"] else None
+        if not analysis or payload.start >= analysis["duration"] - 1:
+            raise HTTPException(status_code=409, detail="אפשר לסמן כניסה רק בתוך השיר, אחרי שהזיהוי הסתיים")
+        found = analysis.get("vocal_entry") or {"sections": []}
+        later = [s for s in found["sections"] if s["end"] > payload.start + 0.5]
+        first = {"start": payload.start, "end": later[0]["end"] if later else analysis["duration"]}
+        entry = {**found, "start": payload.start, "sections": [first, *later[1:]]}
+        beats = analysis["tempo"]["beats"]
+        if len(beats) > 1:
+            entry["beats_before"] = sum(b < payload.start - 0.05 for b in beats)
+        analysis["vocal_entry"] = entry
+        conn.execute("UPDATE projects SET analysis_json=?, updated_at=? WHERE id=?", (json.dumps(analysis), now(), project_id))
+
 
 TIMELINE_KEYS = ("chords", "tempo", "vocal_entry", "duration")
 

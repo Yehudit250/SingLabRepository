@@ -4,6 +4,7 @@ import { Shell } from './components'
 import Arrange from './pages/Arrange'
 import Backing from './pages/Backing'
 import Home from './pages/Home'
+import Narrate from './pages/Narrate'
 import NewSong from './pages/NewSong'
 import Privacy from './pages/Privacy'
 import Process from './pages/Process'
@@ -21,6 +22,7 @@ export default function SingLabApp() {
               <Route path="/" element={<Home />} />
               <Route path="/new" element={<NewSong />} />
               <Route path="/projects" element={<Projects />} />
+              <Route path="/narration/:id" element={<Narrate />} />
               <Route path="/project/:id/backing" element={<Backing />} />
               <Route path="/project/:id/arrange" element={<Arrange />} />
               <Route path="/project/:id/record" element={<Record />} />

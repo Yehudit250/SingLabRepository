@@ -25,10 +25,12 @@ def rows(conn, project_id: str) -> list:
 
 def out(row) -> dict:
     return {"id": row["id"], "name": row["name"], "role": row["role"], "volume": row["volume"], "pan": row["pan"],
-            "muted": bool(row["muted"]), "tune": bool(row["tune"]), "guest": bool(row["guest"])}
+            "muted": bool(row["muted"]), "tune": bool(row["tune"]), "guest": bool(row["guest"]),
+            "voice": row["voice"]}
 
 
-def create(conn, project_id: str, role: str = "lead", name: str = "", guest: bool = False):
+def create(conn, project_id: str, role: str = "lead", name: str = "", guest: bool = False,
+           label: str = ""):
     existing = rows(conn, project_id)
     if len(existing) >= MAX_TRACKS:
         raise TooManyTracks
@@ -36,9 +38,10 @@ def create(conn, project_id: str, role: str = "lead", name: str = "", guest: boo
     if not name:
         taken = {r["name"] for r in existing}
         number = same + 1
-        while f"{ROLE_NAMES[role]} {number}" in taken:
+        label = label or ROLE_NAMES[role]
+        while f"{label} {number}" in taken:
             number += 1
-        name = f"{ROLE_NAMES[role]} {number}"
+        name = f"{label} {number}"
     track_id = str(uuid.uuid4())
     conn.execute("""INSERT INTO tracks(id,project_id,name,role,volume,pan,muted,tune,guest,sort_order,created_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?)""",

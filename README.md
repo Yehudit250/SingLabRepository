@@ -59,17 +59,14 @@ Heavy work runs on the server in a processing queue (`backend/app/worker.py`), o
 
 ## Backing track from a full song
 
-On "שיר חדש" choose "יש לי שיר מקורי". The server runs `separate` jobs (`backend/app/dsp/separation.py`) with [Demucs](https://github.com/facebookresearch/demucs) (MIT licence, commercial use allowed):
+On "שיר חדש" choose "יש לי שיר מקורי". The server runs `separate` jobs (`backend/app/dsp/separation.py`) with plain signal processing. There is no AI model, no outside service and nothing to download: what is mixed to the exact middle of the stereo picture, inside the range of a voice, is taken out. A six-minute song takes well under a minute.
 
-- **גבוהה**: `htdemucs`, about 1× the song length on a laptop CPU.
-- **מקסימלית**: `htdemucs_ft`, 4 fine-tuned models, cleanest result, about 4× slower.
-
-Model weights are downloaded once on first use (about 80MB for `htdemucs`, about 320MB for `htdemucs_ft`) into `~/.cache/torch/hub`.
+It works best on stereo songs with a dry lead voice; some echo of the singer can remain. A mono song has no middle, so there the singer is only lowered a little and the page says so.
 
 Outputs:
 - **backing**: drums, bass and other instruments, exportable as MP3/WAV.
 - **guide**: the original vocal, playable quietly in the headphones while recording.
-- **vocal_entry**: from `dsp/vocal_entry.py`, when to start singing, every entry after an instrumental break, and the beats of the intro.
+- **vocal_entry**: from `dsp/vocal_entry.py` (an estimate; the user can set the exact moment), when to start singing, every entry after an instrumental break, and the beats of the intro.
 
 The recording page shows a countdown before each entry. The original song file is deleted right after separation.
 
@@ -110,6 +107,17 @@ Every singer, second voice, choir or accompaniment part has its own channel (`tr
 - `POST /projects/{id}/tracks`, `PATCH` / `DELETE /projects/{id}/tracks/{trackId}`.
 
 `harmony_ranges` and `choir_ranges` (lists of `[start, end]`, empty = whole song) limit the automatic harmony and choir to chosen parts. They are cleared when the song is rearranged.
+
+## Narration
+
+A project of kind `narration` needs no backing track: story, podcast, lesson or announcement (up to 15 minutes, `SINGLAB_MAX_NARRATION_SECONDS`).
+
+- **Record**: optional script with a teleprompter; as many takes as needed, each placed on a time line and movable; several narrators, one channel each.
+- **Voices** (`dsp/narration.py`, `STYLES`): a character per narrator, such as storyteller, radio, giant or phone. `GET /projects/{id}/tracks/{track}/voice-preview?voice=` returns a few seconds of the narrator's own take.
+- **Sounds** (`dsp/sounds.py`): background music, voices without instruments, ambience and short effects. All are synthesised on demand, so there are no files and no copyrights. Users can also upload their own.
+- **Render** (job kind `narrate`): cleaning, long pauses shortened (sounds move along with the words), background lowered under speech, loudness brought to about -16 LUFS.
+
+The script, sounds and settings are one document, saved by `PUT /projects/{id}/narration`.
 
 ## Key detection
 

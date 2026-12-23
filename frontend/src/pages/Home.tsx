@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Mic, Music2, Sparkles, Upload, Users, Wand2 } from 'lucide-react'
+import { BookOpen, Mic, Music2, Sparkles, Upload, Users, Wand2 } from 'lucide-react'
 import { api, projectLink, type Project } from '../api'
 import { SongCard } from '../components'
 
@@ -53,6 +53,7 @@ export default function Home() {
           <p>מעלים פלייבק, מקליטים, ומקבלים שיר מוכן. בלי ידע בהפקה ובלי עלות של אולפן.</p>
           <div className="hero-actions">
             <button className="primary big" onClick={() => nav('/new')}><Mic />מתחילים שיר חדש</button>
+            <button className="secondary big" onClick={() => nav('/new?from=voice')}><BookOpen />קריינות, סיפור או פודקאסט</button>
           </div>
         </div>
         <StudioOrb />

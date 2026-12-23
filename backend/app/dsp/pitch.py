@@ -171,8 +171,12 @@ def _hann(half: int) -> np.ndarray:
     return w
 
 
-def psola_shift(x: np.ndarray, times: np.ndarray, f0: np.ndarray, shift: np.ndarray, sr: int = SR) -> np.ndarray:
-    """Time-varying pitch shift by TD-PSOLA. Preserves duration and formants (voice timbre)."""
+def psola_shift(x: np.ndarray, times: np.ndarray, f0: np.ndarray, shift: np.ndarray, sr: int = SR,
+                formant: float = 1.0) -> np.ndarray:
+    """Time-varying pitch shift by TD-PSOLA. Preserves duration and formants (voice timbre).
+
+    formant: below 1 sounds like a bigger person, above 1 like a smaller one.
+    """
     n = len(x)
     if n == 0:
         return x
@@ -212,7 +216,13 @@ def psola_shift(x: np.ndarray, times: np.ndarray, f0: np.ndarray, shift: np.ndar
         a0, a1 = mk - half, mk + half + 1
         grain = np.zeros(2 * half + 1)
         s0, s1 = max(0, a0), min(n, a1)
-        grain[s0 - a0: s1 - a0] = x[s0:s1]
+        if formant == 1.0:
+            grain[s0 - a0: s1 - a0] = x[s0:s1]
+        else:  # read the same pulse slower or faster: moves the resonances and not the pitch
+            at = np.arange(-half, half + 1) * formant + mk
+            lo, hi = max(0, int(at[0])), min(n, int(at[-1]) + 2)
+            if hi - lo > 1:
+                grain = np.interp(at, np.arange(lo, hi), x[lo:hi], left=0.0, right=0.0)
         center = int(round(ts))
         o0 = center - half
         g0 = max(0, -o0)

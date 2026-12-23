@@ -3,7 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { AlertTriangle, ArrowLeft, Download, Layers, Mic, Pause, Play, Timer, Wand2, ImageIcon } from 'lucide-react'
 import { api, downloadExport, fetchBytes, notify, pollJob, type Job, type ProjectDetail } from '../api'
 import { decode, MultiPlayer, peaks } from '../audio/engine'
-import { CoverPicker, Header, Spinner, Stepper, Waveform } from '../components'
+import { CoverPicker, Header, Spinner, Stepper, TimeField, Waveform } from '../components'
 import { entryDescription, formatPrecise, formatTime } from '../format'
 
 export default function Backing() {
@@ -80,6 +80,14 @@ export default function Backing() {
     setGuide(next)
     player.current?.setLevel(1, next ? 0.7 : 0)
   }
+  const fixEntry = async (start: number) => {
+    try {
+      await api(`/projects/${id}/vocal-entry`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ start }) })
+      setProject(await api<ProjectDetail>(`/projects/${id}`))
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    }
+  }
   const exportFile = async (format: 'mp3' | 'wav') => {
     setExporting(format)
     try {
@@ -128,7 +136,7 @@ export default function Backing() {
           <h2><Wand2 />יוצרים פלייבק מהשיר</h2>
           <div className="progress big"><span style={{ width: `${job.progress * 100}%` }} /></div>
           <p className="process-message"><Spinner /> {job.message}</p>
-          <p className="hint">הבינה המלאכותית מפרידה את השירה מכל כלי הנגינה. זה לוקח בערך כאורך השיר, ואפשר להשאיר את העמוד פתוח.</p>
+          <p className="hint">האתר מנמיך את הזמר ומשאיר את הנגינה. זה לוקח בדרך כלל פחות מדקה.</p>
         </section>
       ) : (
         <div className="backing-layout">
@@ -148,6 +156,16 @@ export default function Backing() {
             </section>
           ) : null}
 
+          {ready && analysis && (
+            <section className="panel entry-fix">
+              <span>הכניסה לא מדויקת? מתחילים לשיר ב־</span>
+              <TimeField label="תחילת השירה" value={entry?.start ?? 0} max={Math.max(0, duration - 2)} onChange={(t) => void fixEntry(t)} />
+              <button type="button" className="ghost" onClick={() => void fixEntry(Math.round((player.current?.position ?? pos) * 100) / 100)}><Timer />בדיוק כאן, במקום שמתנגן</button>
+            </section>
+          )}
+          {analysis?.source?.stereo === false && (
+            <section className="panel entry-fix" role="status"><AlertTriangle /><span>השיר הוקלט במונו (אותו צליל בימין ובשמאל), ולכן הזמר ירד רק מעט. עדיף קובץ סטריאו או פלייבק מוכן.</span></section>
+          )}
           <section className="player-card">
             {ready ? (
               <>

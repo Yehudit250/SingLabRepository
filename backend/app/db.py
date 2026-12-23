@@ -217,6 +217,9 @@ def _create_tables(conn) -> None:
     _add_column(conn, "jobs", "message", "TEXT")
     _add_column(conn, "jobs", "settings_json", "TEXT")
     _add_column(conn, "jobs", "compute_seconds", "DOUBLE PRECISION")
+    _add_column(conn, "projects", "kind", "TEXT NOT NULL DEFAULT 'song'")
+    _add_column(conn, "projects", "narration_json", "TEXT")
+    _add_column(conn, "tracks", "voice", "TEXT NOT NULL DEFAULT 'natural'")
     conn.execute("CREATE INDEX IF NOT EXISTS projects_user_idx ON projects(user_id)")
     if SUPABASE_DB_URL:
         for table in TABLES:  # no policies: only the server's own database user gets in

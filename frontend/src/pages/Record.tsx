@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, Headphones, Layers, Mic, Minus, Pause, Play, Plus, RotateCcw, Save, Square, Timer, Volume2, X } from 'lucide-react'
 import { api, fetchBytes, notify, upload, type Analysis, type Asset, type ProjectDetail, type Section, type Track, type TrackRole, type VocalEntry } from '../api'
 import { audioContext, cutRange, decode, encodeWav, joinTakes, listMicrophones, Microphone, peaks, SongPlayer, toDb, type Layer, type Level, type Segment } from '../audio/engine'
-import { Header, LevelMeter, PartsLane, Slider, Spinner, Stepper, Waveform } from '../components'
+import { Header, LevelMeter, PartsLane, Slider, Spinner, Stepper, TimeField, Waveform } from '../components'
 import { entryDescription, formatPrecise, formatTime, ROLE_LABEL, sectionLabels } from '../format'
 import { TrackRow, useTracks } from '../tracks'
 
@@ -65,7 +65,7 @@ const MIN_RANGE = 0.5
 /** Time between remarks while singing: long enough to read one without losing the song. */
 const GUIDE_MS = 4000
 /** A friend has one channel, kept only on their own page. */
-const FRIEND_TRACK: Track = { id: 'me', name: '', role: 'lead', volume: 1, pan: 0, muted: false, tune: true, guest: true }
+const FRIEND_TRACK: Track = { id: 'me', name: '', role: 'lead', volume: 1, pan: 0, muted: false, tune: true, guest: true, voice: 'natural' }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -99,6 +99,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
   const [selectedId, setSelectedId] = useState('')
   const [takes, setTakes] = useState<Record<string, AudioBuffer>>({}) // decoded recordings, by asset id
   const [ownSegments, setOwnSegments] = useState<Segment[]>([]) // what a friend already sent from this page
+  const [lastEnd, setLastEnd] = useState<number | null>(null) // where the last saved recording stopped
   const [chosenRange, setRange] = useState<Range | null>(null)
   const { update: updateTrack, add: addTrack, remove: removeTrack } = useTracks(id, setTracks)
 
@@ -423,6 +424,9 @@ export default function Record({ friend = false }: { friend?: boolean }) {
         setTakes((all) => ({ ...all, [asset.id]: take.segment.buffer }))
         setProject(fresh)
         notify('ההקלטה נשמרה בערוץ')
+        setLastEnd(take.end)
+        // Stopped in the middle: the next short recording goes on from exactly there.
+        if (take.end < range.end - MIN_RANGE) setRange({ start: take.end, end: range.end })
         setPhase('ready')
       }
       setTake(null)
@@ -511,16 +515,17 @@ export default function Record({ friend = false }: { friend?: boolean }) {
                 {(['start', 'end'] as const).map((edge) => (
                   <span className="range-edge" key={edge}>
                     {edge === 'start' ? 'מתחילים ב' : 'מסיימים ב'}
-                    <button className="step-btn" aria-label="חצי שנייה קודם" onClick={() => setEdge(edge, range[edge] - 0.5)}><Minus /></button>
-                    <b dir="ltr">{formatPrecise(range[edge])}</b>
-                    <button className="step-btn" aria-label="חצי שנייה אחר כך" onClick={() => setEdge(edge, range[edge] + 0.5)}><Plus /></button>
+                    <TimeField label={edge === 'start' ? 'תחילת ההקלטה' : 'סיום ההקלטה'} value={range[edge]} max={duration} onChange={(t) => setEdge(edge, t)} />
                   </span>
                 ))}
                 <button className="ghost" onClick={() => setEdge('start', time)}>להתחיל מהסמן</button>
                 <button className="ghost" onClick={() => setEdge('end', time)}>לסיים בסמן</button>
+                {lastEnd !== null && Math.abs(lastEnd - range.start) > 0.05 && lastEnd < duration - MIN_RANGE && (
+                  <button className="ghost" onClick={() => pickRange({ start: lastEnd, end: duration })}>להמשיך מסוף ההקלטה האחרונה</button>
+                )}
                 {!whole && <button className="ghost" onClick={() => pickRange({ start: 0, end: duration })}>כל השיר</button>}
               </div>
-              <p className="hint">לוחצים על חלק בשיר (בית, פזמון…) או גוררים את הקווים האדומים כדי לבחור מה להקליט. לחיצה על הגל מזיזה את הסמן.</p>
+              <p className="hint">לוחצים על חלק בשיר (בית, פזמון…) או גוררים את הקווים האדומים כדי לבחור מה להקליט. לחיצה על הגל מזיזה את הסמן. אפשר להקליט כמה קטעים קצרים שרוצים: כל אחד נכנס בדיוק למקום שסימנתם, והכול מתחבר לשיר אחד.</p>
             </>
           )}
 
@@ -548,7 +553,8 @@ export default function Record({ friend = false }: { friend?: boolean }) {
                         return (
                           <div key={a.id} className="clip" style={{ left: pct(r.start), width: pct(Math.min(duration, r.end) - r.start) }}
                             title={`${formatPrecise(r.start)} - ${formatPrecise(r.end)}`}>
-                            <span>{takes[a.id] ? formatTime(r.start + 0.05) : <Spinner />}</span>
+                            <button className="clip-pick" disabled={busy} title="לבחור בדיוק את הקטע הזה, כדי להקליט אותו שוב"
+                              onClick={() => { setSelectedId(t.id); pickRange(r) }}>{takes[a.id] ? formatTime(r.start + 0.05) : <Spinner />}</button>
                             {!busy && <button aria-label="מחיקת ההקלטה" onClick={() => void removeTake(a)}><X /></button>}
                           </div>
                         )

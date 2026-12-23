@@ -38,6 +38,7 @@ class SessionOut(BaseModel):
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     description: str = Field(default="", max_length=4000)
+    kind: Literal["song", "narration"] = "song"
 
 
 class ProjectUpdate(BaseModel):
@@ -55,6 +56,7 @@ class ProjectOut(BaseModel):
     updated_at: str
     expires_at: str | None = None
     cover_url: str | None = None
+    kind: str = "song"
 
 
 class AssetOut(BaseModel):
@@ -98,12 +100,16 @@ class TrackOut(BaseModel):
     muted: bool
     tune: bool
     guest: bool
+    voice: str
 
 
 class TrackCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     role: Role = "lead"
     name: str = Field(default="", max_length=60)
+
+
+Voice = Literal["natural", "story", "radio", "bright", "deep", "young", "robot", "phone", "oldradio", "hall", "thoughts", "far"]
 
 
 class TrackUpdate(BaseModel):
@@ -114,6 +120,48 @@ class TrackUpdate(BaseModel):
     pan: float | None = Field(default=None, ge=-1, le=1)
     muted: bool | None = None
     tune: bool | None = None
+    voice: Voice | None = None
+
+
+class Cue(BaseModel):
+    """A sound on the narration's time line. length 0: the whole sound, or until the end for one that repeats."""
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=60)
+    sound: str = Field(min_length=1, max_length=60)
+    start: float = Field(ge=0, le=7200)
+    length: float = Field(default=0, ge=0, le=7200)
+    volume: float = Field(default=1, ge=0, le=2)
+    fade_in: float = Field(default=0, ge=0, le=20)
+    fade_out: float = Field(default=0, ge=0, le=20)
+    duck: bool = True
+
+
+class NarrationDoc(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    script: str = Field(default="", max_length=60000)
+    words_per_minute: int = Field(default=130, ge=40, le=260)
+    cues: list[Cue] = Field(default=[], max_length=80)
+    noise_reduction: float = Field(default=0.6, ge=0, le=1)
+    longest_pause: float = Field(default=1.2, ge=0, le=5)
+    ducking: float = Field(default=0.7, ge=0, le=1)
+    sounds_volume: float = Field(default=1.0, ge=0, le=2)
+    loudness: Literal["calm", "podcast", "loud"] = "podcast"
+
+
+class MakeRoom(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: float = Field(ge=0, le=7200)
+    by: float = Field(gt=0, le=7200)
+
+
+class EntryUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: float = Field(ge=0, le=7200)
+
+
+class TakeMove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: float = Field(ge=0, le=7200)
 
 
 class ProjectDetail(ProjectOut):
@@ -122,6 +170,7 @@ class ProjectDetail(ProjectOut):
     analysis: dict | None = None
     settings: dict
     latest_job: JobOut | None = None
+    narration: dict | None = None
 
 
 SongRange = tuple[Annotated[float, Field(ge=0, le=3600)], Annotated[float, Field(ge=0, le=3600)]]

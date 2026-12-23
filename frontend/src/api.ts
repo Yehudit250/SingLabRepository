@@ -10,6 +10,7 @@ export type Project = {
   expires_at: string | null
   /** The song's cover picture (opaque binary, decoded in the browser), if one was chosen. */
   cover_url: string | null
+  kind: 'song' | 'narration'
 }
 
 export type Asset = {
@@ -38,6 +39,34 @@ export type Track = {
   tune: boolean
   /** Recorded by an invited friend. */
   guest: boolean
+  /** Narration: the character of the voice. */
+  voice: string
+}
+
+/** A sound from the library. `gain`: its natural level next to the narrator. */
+export type Sound = { key: string; name: string; category: 'music' | 'voices' | 'ambience' | 'effects'; loops: boolean; gain: number }
+/** A sound placed on the narration. length 0: the whole sound, or until the end for one that repeats. */
+export type Cue = {
+  id: string
+  /** Library key, or "asset:<id>" for the user's own file. */
+  sound: string
+  start: number
+  length: number
+  volume: number
+  fade_in: number
+  fade_out: number
+  /** Steps back while someone speaks. */
+  duck: boolean
+}
+export type Narration = {
+  script: string
+  words_per_minute: number
+  cues: Cue[]
+  noise_reduction: number
+  longest_pause: number
+  ducking: number
+  sounds_volume: number
+  loudness: 'calm' | 'podcast' | 'loud'
 }
 
 export type Chord = { start: number; end: number; name: string; root: number | null; tones: number[] }
@@ -59,7 +88,7 @@ export type Analysis = {
   duration: number
   /** Present when the backing was created from a full song: where the singing starts. */
   vocal_entry?: VocalEntry | null
-  source?: { name: string; quality: string }
+  source?: { name: string; stereo?: boolean }
   /** Parts of the song on the current (possibly rearranged) timeline. */
   structure?: Section[]
   /** Parts of the original backing, and the order they are played in. */
@@ -122,7 +151,7 @@ export type ProcessResult = {
 export type Job = {
   id: string
   project_id: string
-  kind: 'analysis' | 'process' | 'separate' | 'remix'
+  kind: 'analysis' | 'process' | 'separate' | 'remix' | 'narrate'
   status: 'queued' | 'running' | 'completed' | 'failed' | 'rejected'
   progress: number
   message: string | null
@@ -137,14 +166,15 @@ export type ProjectDetail = Project & {
   analysis: Analysis | null
   settings: Settings
   latest_job: Job | null
+  narration: Narration | null
 }
 
 export type Config = {
   max_song_seconds: number
+  max_narration_seconds: number
   retention_days: number
   max_upload_mb: number
   defaults: Settings
-  separation_available: boolean
 }
 
 /** The login ended (or never was): the login page is shown instead of the current one. */
@@ -293,6 +323,7 @@ export const notify = (text: string, kind: 'success' | 'error' = 'success') =>
 
 /** Where to continue working on a project, according to how far it got. */
 export function projectLink(p: Project): string {
+  if (p.kind === 'narration') return `/narration/${p.id}`
   if (['ready', 'exported', 'processing'].includes(p.status)) return `/project/${p.id}/result`
   if (p.status === 'recorded') return `/project/${p.id}/process`
   if (p.status === 'separating') return `/project/${p.id}/backing`

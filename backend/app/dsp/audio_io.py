@@ -37,6 +37,14 @@ def save_flac(path: Path, data: np.ndarray, sr: int = SR) -> None:
     sf.write(str(path), np.clip(data, -1.0, 1.0), sr, format="FLAC", subtype="PCM_16")
 
 
+def flac_bytes(data: np.ndarray, sr: int = SR) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    sf.write(buf, np.clip(data, -1.0, 1.0), sr, format="FLAC", subtype="PCM_16")
+    return buf.getvalue()
+
+
 def to_wav_bytes(path: Path) -> bytes:
     """Any stored audio file as WAV bytes (for the WAV export)."""
     if path.suffix.lower() == ".wav":

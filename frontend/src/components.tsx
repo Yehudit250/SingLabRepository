@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { NavLink } from 'react-router-dom'
-import { AudioLines, Check, FolderOpen, Home, ImagePlus, LogOut, Music2, Play, Plus, ShieldCheck, Trash2, X } from 'lucide-react'
+import { AudioLines, Check, FolderOpen, Home, ImagePlus, LogOut, Minus, Music2, Play, Plus, ShieldCheck, Trash2, X } from 'lucide-react'
 import { api, coverObjectUrl, notify, removeCover, STATUS_LABEL, uploadCover, type Chord, type Project, type Section, type VocalSection } from './api'
 import { toDb } from './audio/engine'
-import { sectionLabels } from './format'
+import { formatPrecise, parseTime, sectionLabels } from './format'
 import { useSession } from './session'
 
 type Toast = { text: string; kind: 'success' | 'error' }
@@ -244,6 +244,30 @@ export function Slider({ label, value, onChange, min = 0, max = 1, step = 0.05, 
   )
 }
 
+/** An exact moment: typed (1:05.3), or moved by a tenth of a second. */
+export function TimeField({ label, value, max, onChange, disabled }: {
+  label: string
+  value: number
+  max: number
+  onChange: (t: number) => void
+  disabled?: boolean
+}) {
+  const set = (t: number) => onChange(Math.max(0, Math.min(max, Math.round(t * 100) / 100)))
+  const commit = (input: HTMLInputElement) => {
+    const t = parseTime(input.value)
+    if (t !== null && Math.abs(t - value) > 0.04) set(t)
+    else input.value = formatPrecise(value)
+  }
+  return (
+    <span className="time-field" dir="ltr">
+      <button type="button" className="step-btn" aria-label={`${label}: עשירית שנייה קודם`} disabled={disabled} onClick={() => set(value - 0.1)}><Minus /></button>
+      <input key={value} defaultValue={formatPrecise(value)} aria-label={label} title="אפשר להקליד זמן, למשל 1:05.3" disabled={disabled}
+        onBlur={(e) => commit(e.target)} onKeyDown={(e) => { if (e.key === 'Enter') commit(e.currentTarget) }} />
+      <button type="button" className="step-btn" aria-label={`${label}: עשירית שנייה אחר כך`} disabled={disabled} onClick={() => set(value + 0.1)}><Plus /></button>
+    </span>
+  )
+}
+
 export function Spinner() {
   return <span className="spinner" aria-hidden="true" />
 }
@@ -345,7 +369,7 @@ export function SongCard({ project, detail, onOpen, onDelete }: {
     <article className="song-card" style={{ '--card': cardColor(project.id) } as CSSProperties}>
       <button type="button" className="song-card-open" onClick={onOpen} aria-label={`פתיחת ${project.name}`}>
         <div className="song-card-top">
-          <span className="tag">{STATUS_LABEL[project.status] ?? project.status}</span>
+          <span className="tag">{project.kind === 'narration' && 'קריינות · '}{STATUS_LABEL[project.status] ?? project.status}</span>
           <GlowWave seed={project.id} color={cardColor(project.id)} />
         </div>
         <div className="song-card-body">

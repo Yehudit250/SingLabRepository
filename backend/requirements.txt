@@ -8,5 +8,3 @@ numpy>=1.26
 scipy>=1.11
 soundfile>=0.12
 lameenc>=1.7
-# Backing-track creation from a full song (Demucs, MIT licence). Pulls PyTorch (~250MB).
-demucs>=4.0

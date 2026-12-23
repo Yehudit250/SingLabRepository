@@ -1,7 +1,7 @@
 """SingLab audio engine.
 
 Each stage lives in its own module so a component can be replaced
-(e.g. swapping classic pitch correction for an AI model) without touching the rest:
+without touching the rest:
 
 - audio_io  : load / save / encode
 - analysis  : key, chords and tempo detection from the backing track
