@@ -1,6 +1,38 @@
 ﻿from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+MIN_PASSWORD = 8
+
+
+class Credentials(BaseModel):
+    username: str = Field(max_length=200)
+    password: str = Field(max_length=200)
+
+    @field_validator("username")
+    @classmethod
+    def tidy_name(cls, value: str) -> str:
+        return " ".join(value.split())
+
+
+class NewAccount(Credentials):
+    @field_validator("username")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        if not 2 <= len(value) <= 40 or not value.isprintable():
+            raise ValueError("invalid name")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def valid_password(cls, value: str) -> str:
+        if len(value) < MIN_PASSWORD:
+            raise ValueError("password too short")
+        return value
+
+
+class SessionOut(BaseModel):
+    username: str | None
 
 
 class ProjectCreate(BaseModel):

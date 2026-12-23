@@ -57,6 +57,7 @@ function enoughAt(parts: Section[] | undefined): number | null {
 export default function Record({ friend = false }: { friend?: boolean }) {
   const { id } = useParams()
   const nav = useNavigate()
+  const base = friend ? `/join/${id}` : `/projects/${id}` // friends have no account: the invite address is open to them
   const [project, setProject] = useState<ProjectDetail | null>(null)
   const [backing, setBacking] = useState<AudioBuffer | null>(null)
   const [wave, setWave] = useState<Float32Array | null>(null)
@@ -91,7 +92,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
     let timer: ReturnType<typeof setTimeout>
     const load = async () => {
       try {
-        const p = await api<ProjectDetail>(`/projects/${id}`)
+        const p = await api<ProjectDetail>(base)
         if (!alive) return
         setProject(p)
         if (!p.analysis) timer = setTimeout(load, 1500)
@@ -114,7 +115,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
       }
     }).catch(() => notify('טעינת הפלייבק נכשלה', 'error'))
     return () => { alive = false; clearTimeout(timer) }
-  }, [id])
+  }, [base])
 
   useEffect(() => () => {
     backingSource.current?.stop()
@@ -280,7 +281,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
       form.append('singer', friend ? singer.trim() : '')
       form.append('lead', String(!friend))
       form.append('replace', 'true')
-      await upload<Asset>(`/projects/${id}/recordings`, form)
+      await upload<Asset>(`${base}/recordings`, form)
       mic.current?.close()
       mic.current = null
       if (friend) setPhase('done')

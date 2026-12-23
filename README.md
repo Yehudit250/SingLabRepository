@@ -133,10 +133,26 @@ Audio is never served as an audio file. `GET /assets/{id}/data` and `GET /projec
 - Every processing job records its compute time. See `GET /stats/cost`.
 - Voices are never used to train models.
 
+## Accounts
+
+Login is a name and a password, without e-mail (`backend/app/auth.py`).
+- Every user sees only their own songs. `auth.guard` runs before every route, so a new route is private unless it is added to `PUBLIC_PATHS`.
+- Passwords are stored as scrypt hashes. The session is a random token in an HttpOnly cookie, valid for 30 days.
+- The first account that is opened receives the songs made before there were accounts.
+- With no e-mail there is no self-service recovery. The site owner sets a new password with `python -m backend.app.reset_password "user name"`.
+
 ## Group recording
 
-The result page has an invite link (`/join/{projectId}`). Each friend records over the backing track, and "עדכון התוצאה" merges all voices, each aligned separately. Browsers allow the microphone only on `localhost` or HTTPS, so friends on other computers need the site deployed over HTTPS.
+The result page has an invite link (`/join/{projectId}`). Friends need no account: the link opens only the backing track and sending a take (`/join/...` in the API). Each friend records over the backing track, and "עדכון התוצאה" merges all voices, each aligned separately. Browsers allow the microphone only on `localhost` or HTTPS, so friends on other computers need the site deployed over HTTPS.
 
 ## Data
 
-SQLite and audio are stored under `backend/data` (`SINGLAB_DATA_DIR` overrides it). The schema is migrated automatically on startup.
+Users, songs and jobs are stored in Supabase (Postgres) when `SUPABASE_DB_URL` is set, otherwise in a SQLite file under `backend/data`. To connect Supabase:
+
+1. In the Supabase dashboard: **Connect** > **Session pooler**, and copy the connection string.
+2. Fill in `SUPABASE_DB_URL` and `SUPABASE_DB_PASSWORD` in `backend/.env` (see `backend/.env.example`).
+3. Restart the server. The tables are created in a schema named `singlab`, and existing local users and songs are copied over once, if the database is empty.
+
+The `singlab` schema is not served by Supabase's public web API. Do not add it to the exposed schemas.
+
+Audio files stay on the server's disk, under `backend/data/storage` (`SINGLAB_DATA_DIR` overrides `backend/data`). The schema is migrated automatically on startup.

@@ -570,3 +570,15 @@ input:not([type='range']), select { background: rgba(8, 7, 22, 0.7); border-colo
 .knob-value-text, .knob-label { unicode-bidi: plaintext; }
 /* EQ: low on the left, like the curve above it. */
 .unit-eq .knob-row { direction: ltr; }
+
+/* ---------- login ---------- */
+.login-form { display: grid; gap: 16px; max-width: 420px; margin-inline: auto; }
+.login-form input { width: 100%; }
+.login-form .ghost { justify-self: center; }
+.login-error { margin: 0; color: #fda4af; }
+.account { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.account b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 760px) {
+  .account b { display: none; }
+  .account .ghost { flex-direction: column; gap: 2px; font-size: 0.72rem; }
+}

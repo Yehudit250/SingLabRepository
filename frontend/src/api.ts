@@ -125,7 +125,13 @@ export type Config = {
   separation_available: boolean
 }
 
+/** The login ended (or never was): the login page is shown instead of the current one. */
+function checkLogin(status: number) {
+  if (status === 401) window.dispatchEvent(new Event('singlab-logged-out'))
+}
+
 async function errorText(r: Response): Promise<string> {
+  checkLogin(r.status)
   try {
     const body = await r.json()
     if (typeof body.detail === 'string') return body.detail
@@ -138,7 +144,10 @@ async function errorText(r: Response): Promise<string> {
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const r = await fetch(API + path, options)
   if (!r.ok) throw new Error(await errorText(r))
-  return (r.status === 204 ? undefined : await r.json()) as T
+  if (r.status === 204) return undefined as T
+  // A site published without the API server answers every address with its HTML page.
+  if (!r.headers.get('Content-Type')?.includes('json')) throw new Error('השרת אינו זמין כרגע')
+  return (await r.json()) as T
 }
 
 export const postJson = <T,>(path: string, body: unknown) =>
@@ -153,6 +162,7 @@ export function upload<T>(path: string, form: FormData, onProgress?: (p: number)
     xhr.onload = () => {
       let body: { detail?: unknown } | null = null
       try { body = JSON.parse(xhr.responseText) } catch { /* ignore */ }
+      checkLogin(xhr.status)
       if (xhr.status >= 200 && xhr.status < 300) resolve(body as T)
       else reject(new Error(typeof body?.detail === 'string' ? body.detail : `שגיאה ${xhr.status}`))
     }

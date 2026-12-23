@@ -1,13 +1,23 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { NavLink } from 'react-router-dom'
-import { AudioLines, Check, FolderOpen, Home, ImagePlus, Music2, Play, Plus, ShieldCheck, Trash2, X } from 'lucide-react'
-import { coverObjectUrl, notify, removeCover, STATUS_LABEL, uploadCover, type Chord, type Project, type Section, type VocalSection } from './api'
+import { AudioLines, Check, FolderOpen, Home, ImagePlus, LogOut, Music2, Play, Plus, ShieldCheck, Trash2, X } from 'lucide-react'
+import { api, coverObjectUrl, notify, removeCover, STATUS_LABEL, uploadCover, type Chord, type Project, type Section, type VocalSection } from './api'
 import { toDb } from './audio/engine'
 import { sectionLabels } from './format'
+import { useSession } from './session'
 
 type Toast = { text: string; kind: 'success' | 'error' }
 
 export function Shell({ children }: { children: ReactNode }) {
+  const { username } = useSession()
+  const logout = async () => {
+    try {
+      await api('/auth/logout', { method: 'POST' })
+      location.assign('/') // a full reload also clears songs and pictures kept in memory
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    }
+  }
   const [toast, setToast] = useState<Toast | null>(null)
   useEffect(() => {
     const fn = (e: Event) => setToast((e as CustomEvent<Toast>).detail)
@@ -32,6 +42,12 @@ export function Shell({ children }: { children: ReactNode }) {
           <NavLink to="/projects"><FolderOpen />השירים שלי</NavLink>
           <NavLink to="/privacy"><ShieldCheck />פרטיות</NavLink>
         </nav>
+        {username && (
+          <div className="account">
+            <b title={username}>{username}</b>
+            <button type="button" className="ghost" onClick={() => void logout()}><LogOut />יציאה</button>
+          </div>
+        )}
         <div className="sidebar-note">
           <AudioLines />
           <p>הקול שלך נשאר שלך. לא משמש לאימון, ונמחק אוטומטית אחרי 7 ימים.</p>

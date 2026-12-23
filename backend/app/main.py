@@ -7,11 +7,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 
-from . import db, worker
+from . import auth, db, worker
 from .dsp import arrange, audio_io, pipeline, separation, structure
 from .schemas import (ArrangeRequest, AssetOut, JobOut, ProcessSettings, ProjectCreate, ProjectDetail, ProjectOut,
                       ProjectUpdate)
@@ -21,7 +21,8 @@ RETENTION_DAYS = float(os.environ.get("SINGLAB_RETENTION_DAYS", 7))
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 BACKING_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg"}
 
-app = FastAPI(title="SingLab API", version="0.2.0")
+app = FastAPI(title="SingLab API", version="0.3.0", dependencies=[Depends(auth.guard)])
+app.include_router(auth.router)
 _origins = [o.strip() for o in os.environ.get(
     "SINGLAB_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=_origins, allow_credentials=True,
@@ -112,19 +113,20 @@ def cost_stats() -> dict:
 # ---------- projects ----------
 
 @app.post("/projects", response_model=ProjectOut, status_code=201)
-def create_project(payload: ProjectCreate) -> dict:
+def create_project(payload: ProjectCreate, request: Request) -> dict:
     stamp = now()
     pid = str(uuid.uuid4())
     with database() as conn:
-        conn.execute("INSERT INTO projects(id,name,description,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                     (pid, payload.name, payload.description, "draft", stamp, stamp))
+        conn.execute("INSERT INTO projects(id,user_id,name,description,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                     (pid, request.state.user_id, payload.name, payload.description, "draft", stamp, stamp))
         return project_out(get_project(conn, pid))
 
 
 @app.get("/projects", response_model=list[ProjectOut])
-def list_projects() -> list[dict]:
+def list_projects(request: Request) -> list[dict]:
     with database() as conn:
-        rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+        rows = conn.execute("SELECT * FROM projects WHERE user_id=? ORDER BY updated_at DESC",
+                            (request.state.user_id,)).fetchall()
         covers = _covers(conn)
     return [project_out(r, covers.get(r["id"])) for r in rows]
 
@@ -277,6 +279,37 @@ async def upload_recording(project_id: str, file: UploadFile = File(...), hint_m
             _remove_assets(conn, [r for r in rows if json.loads(r["meta_json"] or "{}").get("singer", "") == singer])
         touch(conn, project_id, "recorded")
     return asset
+
+
+# ---------- invited friends (no account) ----------
+# The project id in the invite link is what lets a friend in, and only to what recording needs:
+# the backing and guide tracks, the song's analysis, and sending a take of their own.
+
+GUEST_KINDS = ("backing", "guide")
+
+
+@app.get("/join/{project_id}", response_model=ProjectDetail)
+def read_invite(project_id: str) -> dict:
+    project = read_project(project_id)
+    assets = [{**a, "data_url": f"/join/{project_id}{a['data_url']}"} for a in project["assets"] if a["kind"] in GUEST_KINDS]
+    return {**project, "description": "", "cover_url": None, "assets": assets, "latest_job": None}
+
+
+@app.get("/join/{project_id}/assets/{asset_id}/data")
+def invite_asset_data(project_id: str, asset_id: str) -> FileResponse:
+    with database() as conn:
+        row = find_asset(conn, asset_id)
+    if row["project_id"] != project_id or row["kind"] not in GUEST_KINDS:
+        raise HTTPException(status_code=404, detail="הקובץ לא נמצא")
+    return asset_data(asset_id)
+
+
+@app.post("/join/{project_id}/recordings", response_model=AssetOut, status_code=201)
+async def upload_friend_recording(project_id: str, file: UploadFile = File(...), hint_ms: float = Form(0.0),
+                                  singer: str = Form("")) -> dict:
+    if not singer.strip():  # an empty name marks the project owner's own take
+        raise HTTPException(status_code=422, detail="יש לכתוב את השם שלך")
+    return await upload_recording(project_id, file, hint_ms, singer, lead=False, replace=True)
 
 
 # ---------- song structure & arrangement ----------
