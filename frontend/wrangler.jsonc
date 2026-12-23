@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  // Must match the Worker's name in the Cloudflare dashboard.
+  "name": "singlabrepository",
+  "compatibility_date": "2026-12-01",
+  // `wrangler deploy` builds the site first, so the source files are never what gets published.
+  "build": { "command": "npm run build" },
+  "assets": {
+    "directory": "./dist",
+    // Client-side routes (/project/..., /join/...) are served by index.html.
+    "not_found_handling": "single-page-application"
+  }
+}
