@@ -12,6 +12,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from . import tracks
+
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 DATA_DIR = Path(os.environ.get("SINGLAB_DATA_DIR") or Path(__file__).resolve().parents[1] / "data").resolve()
@@ -124,7 +126,7 @@ def connection():
 
 # ---------- schema ----------
 
-TABLES = ("users", "sessions", "projects", "assets", "jobs")
+TABLES = ("users", "sessions", "projects", "assets", "jobs", "tracks")
 
 SCHEMA = """
     CREATE TABLE IF NOT EXISTS users (
@@ -174,6 +176,20 @@ SCHEMA = """
         updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS jobs_project_idx ON jobs(project_id);
+    CREATE TABLE IF NOT EXISTS tracks (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        volume DOUBLE PRECISION NOT NULL DEFAULT 1,
+        pan DOUBLE PRECISION NOT NULL DEFAULT 0,
+        muted INTEGER NOT NULL DEFAULT 0,
+        tune INTEGER NOT NULL DEFAULT 1,
+        guest INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS tracks_project_idx ON tracks(project_id);
 """
 
 
@@ -215,7 +231,7 @@ def _import_local_data(conn) -> None:
     count = 0
     with _sqlite_connection() as local:
         present = {r["name"] for r in local.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table in ("users", "projects", "assets", "jobs"):
+        for table in ("users", "projects", "assets", "jobs", "tracks"):
             if table not in present:  # a file from before user accounts
                 continue
             for row in local.execute(f"SELECT * FROM {table}").fetchall():
@@ -232,6 +248,7 @@ def initialize_database() -> None:
         _create_tables(conn)
         if SUPABASE_DB_URL:
             _import_local_data(conn)
+        tracks.migrate(conn)
         # Older versions stored the backing track as kind 'upload'.
         conn.execute("UPDATE assets SET kind='backing' WHERE kind='upload'")
         # Jobs interrupted by a server restart can never finish.

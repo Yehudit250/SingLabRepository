@@ -14,6 +14,7 @@ MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 
 MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
 
 ANALYSIS_SR = 22050
+KEY_VERSION = 2  # raise when key / chord detection changes: older songs are then detected again
 
 
 def _stft_mag(x: np.ndarray, n_fft: int, hop: int) -> np.ndarray:
@@ -28,18 +29,43 @@ def _stft_mag(x: np.ndarray, n_fft: int, hop: int) -> np.ndarray:
     return np.concatenate(out, axis=0)
 
 
-def chromagram(x: np.ndarray, sr: int, n_fft: int = 4096, hop: int = 2048) -> tuple[np.ndarray, np.ndarray, float]:
-    """Return (chroma[frames, 12], frame_energy[frames], frame_duration)."""
-    mag = _stft_mag(x, n_fft, hop)
+def _tuning(mag: np.ndarray, freqs: np.ndarray) -> float:
+    """How far the recording is from A=440, in semitones (-0.5..0.5), from its clearest spectral peaks."""
+    lo, hi = np.searchsorted(freqs, [250, 2000])
+    m = mag[::4]
+    mid, left, right = m[:, lo:hi], m[:, lo - 1: hi - 1], m[:, lo + 1: hi + 1]
+    peak = (mid > left) & (mid >= right) & (mid > 0.1 * m[:, lo:hi].max(axis=1, keepdims=True)) & (mid > 1e-3)
+    frame, k = np.nonzero(peak)
+    if not len(k):
+        return 0.0
+    l, c, r = (np.log(v[frame, k] + 1e-9) for v in (left, mid, right))
+    exact = freqs[lo + k] + 0.5 * (l - r) / np.minimum(l - 2 * c + r, -1e-9) * (freqs[1] - freqs[0])
+    turn = np.exp(2j * np.pi * 12 * np.log2(exact / 440.0))  # the average on a circle: +0.49 and -0.49 are close
+    mean = (turn * mid[frame, k]).sum() / mid[frame, k].sum()
+    return float(np.angle(mean) / (2 * np.pi)) if abs(mean) > 0.15 else 0.0
+
+
+def chromagram(x: np.ndarray, sr: int, n_fft: int = 8192, hop: int = 2048) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Return (chroma[frames, 12], frame_energy[frames], frame_duration, tuning).
+
+    Every semitone is one band, and only what stands out from the neighbouring bands counts. Summing raw FFT bins
+    instead gives some notes more bins than others, and then noise and drums alone "vote" for the same key every time.
+    """
+    mag = _stft_mag(np.pad(x, (n_fft // 2, n_fft // 2)), n_fft, hop)
     freqs = np.fft.rfftfreq(n_fft, 1 / sr)
-    valid = (freqs >= 55) & (freqs <= 4200)
-    pcs = (np.round(12 * np.log2(freqs[valid] / 440.0) + 69).astype(int)) % 12
-    mapping = np.zeros((valid.sum(), 12), dtype=np.float32)
-    mapping[np.arange(len(pcs)), pcs] = 1.0
-    spec = np.log1p(100 * mag[:, valid])
-    chroma = spec @ mapping
-    energy = (mag ** 2).mean(axis=1)
-    return chroma, energy, hop / sr
+    tuning = _tuning(mag, freqs)
+    notes = np.arange(40, 97)  # E2 .. C7
+    position = 12 * np.log2(np.maximum(freqs, 1.0) / 440.0) + 69 - tuning
+    bands = np.maximum(0, 1 - np.abs(position[:, None] - notes[None, :]) / 0.6).astype(np.float32)
+    for j, note in enumerate(notes):  # low notes are narrower than the bin spacing: use the nearest bin
+        bands[np.argmin(np.abs(position - note)), j] = 1.0
+    bands /= bands.sum(axis=0)
+    level = np.sqrt(mag @ bands)
+    level = np.maximum(0, level - uniform_filter1d(level, size=7, axis=1, mode="nearest"))
+    chroma = np.zeros((len(level), 12), dtype=np.float32)
+    for j, note in enumerate(notes):
+        chroma[:, note % 12] += level[:, j]
+    return chroma, (mag ** 2).mean(axis=1), hop / sr, tuning
 
 
 def _scale(root: int, mode: str) -> list[int]:
@@ -47,8 +73,9 @@ def _scale(root: int, mode: str) -> list[int]:
 
 
 def detect_key(chroma: np.ndarray, energy: np.ndarray) -> dict:
-    weights = energy / (energy.max() + 1e-12)
-    profile = (chroma * weights[:, None]).sum(axis=0)
+    # Every frame that is not silent has the same say: one loud passage must not decide for the whole song.
+    heard = chroma[energy > energy.max() * 1e-4]
+    profile = (heard / (np.linalg.norm(heard, axis=1, keepdims=True) + 1e-9)).sum(axis=0)
     scores = []
     for mode, template in (("major", MAJOR_PROFILE), ("minor", MINOR_PROFILE)):
         for root in range(12):
@@ -209,14 +236,25 @@ def _resolve_relative(key: dict, chords: list[dict]) -> dict:
     return key
 
 
-def analyze_backing(backing_mono: np.ndarray, sr: int = SR) -> dict:
-    x = resample_poly(backing_mono, ANALYSIS_SR, sr).astype(np.float32) if sr != ANALYSIS_SR else backing_mono
-    chroma, energy, frame_dur = chromagram(x, ANALYSIS_SR)
+def _key_and_chords(x: np.ndarray) -> tuple[dict, list[dict]]:
+    chroma, energy, frame_dur, tuning = chromagram(x, ANALYSIS_SR)
     key = detect_key(chroma, energy)
     chords = detect_chords(chroma, energy, frame_dur, key)
-    key = _resolve_relative(key, chords)
+    return {**_resolve_relative(key, chords), "tuning": round(tuning, 3)}, chords
+
+
+def refresh_key(analysis: dict, backing_mono: np.ndarray, sr: int = SR) -> dict:
+    """Songs analysed by an older version: detect the key and chords again, keep the rest (tempo, parts...)."""
+    key, chords = _key_and_chords(resample_poly(backing_mono, ANALYSIS_SR, sr).astype(np.float32))
+    return {**analysis, "key": key, "chords": chords, "key_version": KEY_VERSION}
+
+
+def analyze_backing(backing_mono: np.ndarray, sr: int = SR) -> dict:
+    x = resample_poly(backing_mono, ANALYSIS_SR, sr).astype(np.float32) if sr != ANALYSIS_SR else backing_mono
+    key, chords = _key_and_chords(x)
     tempo = detect_tempo(x, ANALYSIS_SR)
-    return {"key": key, "chords": chords, "tempo": tempo, "duration": round(len(backing_mono) / sr, 2)}
+    return {"key": key, "chords": chords, "tempo": tempo, "duration": round(len(backing_mono) / sr, 2),
+            "key_version": KEY_VERSION}
 
 
 def chord_at(chords: list[dict], t: float) -> dict | None:

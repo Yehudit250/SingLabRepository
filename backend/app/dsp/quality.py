@@ -14,7 +14,8 @@ def frame_rms_db(x: np.ndarray, sr: int = SR, frame_s: float = 0.02) -> np.ndarr
     return 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9)
 
 
-def assess(vocal: np.ndarray, sr: int = SR) -> dict:
+def assess(vocal: np.ndarray, sr: int = SR, role: str = "lead") -> dict:
+    """Second voices and choirs may sing only a few words, and an instrument may never pause: judged less strictly."""
     db = frame_rms_db(vocal, sr)
     noise = float(np.percentile(db, 10))
     active_mask = db > max(noise + 12, -50)
@@ -26,7 +27,7 @@ def assess(vocal: np.ndarray, sr: int = SR) -> dict:
 
     problems, tips = [], []
     level = "ok"
-    if active_ratio < 0.03 or peak_db < -45:
+    if active_ratio < (0.03 if role == "lead" else 0.003) or peak_db < -45:
         level = "reject"
         problems.append("לא נמצאה שירה בהקלטה, או שהיא שקטה מאוד.")
         tips.append("ודאו שבחרתם את המיקרופון הנכון ושירו קרוב יותר אליו.")
@@ -38,7 +39,9 @@ def assess(vocal: np.ndarray, sr: int = SR) -> dict:
         level = "warning" if level == "ok" else level
         problems.append("יש רגעים שבהם ההקלטה חזקה מדי.")
         tips.append("בקטעים החזקים התרחקו מעט מהמיקרופון.")
-    if snr < 8:
+    if role == "accompaniment":
+        pass  # without pauses there is no noise floor to compare with
+    elif snr < 8:
         level = "reject"
         problems.append("רעשי הרקע כמעט חזקים כמו השירה.")
         tips.append("הקליטו בחדר שקט יותר, עם דלתות וחלונות סגורים.")

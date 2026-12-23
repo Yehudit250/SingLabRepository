@@ -9,7 +9,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.signal import find_peaks, resample_poly
 
 from . import SR
-from .analysis import ANALYSIS_SR, chromagram
+from .analysis import ANALYSIS_SR, _stft_mag
 
 KINDS = ("intro", "verse", "chorus", "bridge", "instrumental", "outro")
 
@@ -45,13 +45,28 @@ def bar_grid(analysis: dict, duration: float) -> np.ndarray:
     return np.concatenate([[0.0], grid])
 
 
+def _bar_chroma(x: np.ndarray, sr: int, n_fft: int = 4096, hop: int = 2048) -> tuple[np.ndarray, np.ndarray, float]:
+    """(chroma[frames, 12], frame_energy[frames], frame_duration): simple bin sums. Comparing bars with each other
+    does not need the balanced notes of analysis.chromagram, and the thresholds here are tuned to this one."""
+    mag = _stft_mag(x, n_fft, hop)
+    freqs = np.fft.rfftfreq(n_fft, 1 / sr)
+    valid = (freqs >= 55) & (freqs <= 4200)
+    pcs = (np.round(12 * np.log2(freqs[valid] / 440.0) + 69).astype(int)) % 12
+    mapping = np.zeros((valid.sum(), 12), dtype=np.float32)
+    mapping[np.arange(len(pcs)), pcs] = 1.0
+    spec = np.log1p(100 * mag[:, valid])
+    chroma = spec @ mapping
+    energy = (mag ** 2).mean(axis=1)
+    return chroma, energy, hop / sr
+
+
 def _bar_features(x: np.ndarray, bars: np.ndarray, duration: float, guide: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     xs = resample_poly(x, 1, 2).astype(np.float32)
-    chroma, energy, frame_dur = chromagram(xs, ANALYSIS_SR, n_fft=4096, hop=1024)
+    chroma, energy, frame_dur = _bar_chroma(xs, ANALYSIS_SR, n_fft=4096, hop=1024)
     gchroma = gpresence = None
     if guide is not None:
         gs = resample_poly(guide, 1, 2).astype(np.float32)
-        gchroma, genergy, _ = chromagram(gs, ANALYSIS_SR, n_fft=4096, hop=1024)
+        gchroma, genergy, _ = _bar_chroma(gs, ANALYSIS_SR, n_fft=4096, hop=1024)
         gdb = 10 * np.log10(genergy + 1e-12)
         gpresence = (gdb > np.percentile(gdb, 95) - 24).astype(float)
     edges = np.append(bars, duration)

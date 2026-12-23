@@ -2,6 +2,7 @@ import { useRef, type CSSProperties, type KeyboardEvent, type PointerEvent, type
 import { AudioWaveform, Flame, Sparkles, Wand2 } from 'lucide-react'
 import type { Settings } from './api'
 import { Spinner } from './components'
+import { EffectsGuide } from './guide'
 
 type FxKey = 'compressor' | 'warmth' | 'eq_low' | 'eq_mid' | 'eq_high' | 'reverb' | 'reverb_type' | 'delay' | 'delay_time'
 type Fx = Pick<Settings, FxKey>
@@ -206,6 +207,7 @@ export function EffectsRack({ settings, onChange, onApply, busy, dirty }: {
             {eq('eq_mid', 'אמצע (נוכחות)', '#c084fc')}
             {eq('eq_high', 'גבוהים (אוויר)', '#60a5fa')}
           </div>
+          <p className="unit-hint">מחזק או מחליש חלקים בצליל: נמוכים לעומק, אמצע לבהירות המילים, גבוהים לברק. 0 = בלי שינוי.</p>
         </div>
 
         <div className="rack-unit unit-space">
@@ -222,9 +224,11 @@ export function EffectsRack({ settings, onChange, onApply, busy, dirty }: {
               {DELAY_TIMES.map(([v, t]) => <button key={v} className={settings.delay_time === v ? 'on' : ''} onClick={() => onChange({ delay_time: v })}>{t}</button>)}
             </div>
           </div>
-          <p className="unit-hint">הדילי מסונכרן לקצב השיר, ונחלש בזמן השירה כדי שהמילים יישארו ברורות.</p>
+          <p className="unit-hint">הריברב נותן תחושה של מקום, מחדר קטן ועד אולם. הדילי מסונכרן לקצב השיר, ונחלש בזמן השירה כדי שהמילים יישארו ברורות.</p>
         </div>
       </div>
+
+      <EffectsGuide />
 
       <div className="rack-foot">
         <p>{dirty ? 'יש שינויים שעוד לא נשמעים בשיר.' : 'כך נשמע השיר עכשיו.'} עדכון אפקטים לוקח שניות ספורות, בלי לעבד מחדש את ההקלטה.</p>

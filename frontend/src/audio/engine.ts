@@ -288,3 +288,102 @@ export function arrangeBuffer(buffer: AudioBuffer, sections: { start: number; en
   }
   return out
 }
+
+// ---------- channels: takes placed on the song's timeline ----------
+
+/** Plays `buffer` from `offset` between two song positions (all in seconds). */
+export type Segment = { buffer: AudioBuffer; start: number; end: number; offset: number }
+export type Layer = { id: string; level: number; pan?: number; segments: Segment[] }
+
+/** The segments without what falls inside start..end. */
+export function cutRange(segments: Segment[], start: number, end: number): Segment[] {
+  return segments.flatMap((s) => {
+    if (s.end <= start || s.start >= end) return [s]
+    const left = s.start < start ? [{ ...s, end: start }] : []
+    const right = s.end > end ? [{ ...s, start: end, offset: s.offset + end - s.start }] : []
+    return [...left, ...right]
+  })
+}
+
+/** Takes from oldest to newest: where they overlap only the newest is heard, as in the server's mix. */
+export const joinTakes = (takes: Segment[]) =>
+  takes.reduce<Segment[]>((heard, take) => [...cutRange(heard, take.start, take.end), take], [])
+
+/** Plays all channels in sync, from any position to any position. */
+export class SongPlayer {
+  private ctx = audioContext()
+  private strips = new Map<string, { gain: GainNode; pan: StereoPannerNode }>()
+  private sources: AudioScheduledSourceNode[] = []
+  private startedAt = 0
+  private from = 0
+  private to = 0
+  playing = false
+  onEnded: () => void = () => {}
+
+  get position(): number {
+    return this.playing ? Math.min(this.to, Math.max(this.from, this.from + this.ctx.currentTime - this.startedAt)) : this.from
+  }
+
+  /** Returns the audio-clock time at which `from` is played. */
+  play(layers: Layer[], from: number, to: number, delay = 0.05): number {
+    this.stop()
+    const when = this.ctx.currentTime + delay
+    for (const layer of layers) {
+      const gain = this.ctx.createGain()
+      const pan = this.ctx.createStereoPanner()
+      gain.gain.value = layer.level
+      pan.pan.value = layer.pan ?? 0
+      gain.connect(pan).connect(this.ctx.destination)
+      this.strips.set(layer.id, { gain, pan })
+      for (const s of layer.segments) {
+        const a = Math.max(from, s.start)
+        const b = Math.min(to, s.end)
+        const offset = s.offset + a - s.start
+        if (b <= a || offset + (b - a) <= 0) continue
+        const early = Math.max(0, -offset) // the take began after its place in the song
+        const source = this.ctx.createBufferSource()
+        source.buffer = s.buffer
+        source.connect(gain)
+        source.start(when + a - from + early, offset + early, b - a - early)
+        this.sources.push(source)
+      }
+    }
+    const clock = this.ctx.createConstantSource() // silent: tells exactly when `to` is reached
+    const mute = this.ctx.createGain()
+    mute.gain.value = 0
+    clock.connect(mute).connect(this.ctx.destination)
+    clock.onended = () => {
+      if (!this.playing) return
+      this.stop()
+      this.from = to
+      this.onEnded()
+    }
+    clock.start(when)
+    clock.stop(when + Math.max(0.01, to - from))
+    this.sources.push(clock)
+    this.startedAt = when
+    this.from = from
+    this.to = to
+    this.playing = true
+    return when
+  }
+
+  setLevel(id: string, level: number, pan?: number): void {
+    const strip = this.strips.get(id)
+    strip?.gain.gain.setTargetAtTime(level, this.ctx.currentTime, 0.03)
+    if (pan !== undefined) strip?.pan.pan.setTargetAtTime(pan, this.ctx.currentTime, 0.03)
+  }
+
+  stop(): void {
+    this.from = this.position
+    this.playing = false
+    for (const s of this.sources) {
+      s.onended = null
+      try { s.stop() } catch { /* not started */ }
+      s.disconnect()
+    }
+    this.sources = []
+    this.strips.forEach(({ gain, pan }) => { gain.disconnect(); pan.disconnect() })
+    this.strips.clear()
+  }
+}

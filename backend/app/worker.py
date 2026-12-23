@@ -10,7 +10,7 @@ import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from . import db
+from . import db, tracks
 from .dsp import analysis as song_analysis, audio_io, pipeline, separation, structure, vocal_entry
 
 log = logging.getLogger("singlab.worker")
@@ -117,19 +117,19 @@ def _run_process(job, rows) -> dict:
         raise RuntimeError("אין עדיין הקלטה לעיבוד")
     settings = json.loads(job["settings_json"] or "{}")
     analysis = json.loads(project["analysis_json"]) if project["analysis_json"] else None
-    recs = []
-    for row in recordings:
-        meta = json.loads(row["meta_json"] or "{}")
-        recs.append({"path": _asset_path(row), "hint_ms": float(meta.get("hint_ms", 0)),
-                     "name": meta.get("singer") or "", "lead": bool(meta.get("lead", True))})
-    recs.sort(key=lambda r: not r["lead"])  # lead singer first: harmonies are built from them
+    channels = [{**t, "clips": []} for t in rows["tracks"]]  # lead singers first: harmonies are built from them
+    by_id = {c["id"]: c for c in channels}
+    for row in recordings:  # oldest first: a newer take covers what it overlaps
+        clip = tracks.clip(row)
+        by_id.get(clip["track"], channels[0])["clips"].append({**clip, "path": _asset_path(row)})
+    channels = [c for c in channels if c["clips"]]
     out_dir = db.STORAGE_DIR / project_id / f"render-{job['id']}"
 
     def progress(p: float, message: str) -> None:
         _update(job["id"], progress=round(0.02 + 0.96 * p, 3), message=message)
 
     try:
-        result = pipeline.process(_asset_path(backing), recs, analysis, settings, out_dir, progress)
+        result = pipeline.process(_asset_path(backing), channels, analysis, settings, out_dir, progress)
     except pipeline.QualityError as exc:
         shutil.rmtree(out_dir, ignore_errors=True)
         return {"rejected": True, "quality": exc.report}
@@ -180,7 +180,7 @@ def _run_remix(job, rows) -> dict:
     def progress(p: float, message: str) -> None:
         _update(job["id"], progress=round(0.02 + 0.96 * p, 3), message=message)
 
-    result = pipeline.remix(_asset_path(rows["backing"]), stems_dir, settings, progress)
+    result = pipeline.remix(_asset_path(rows["backing"]), stems_dir, settings, rows["tracks"], progress)
     stamp = now()
     with db.connection() as conn:
         old = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind IN ('out:mix','out:before')",
@@ -218,9 +218,11 @@ def _run(job_id: str) -> None:
                                   (job["project_id"],)).fetchall()
         source = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind='source' ORDER BY created_at DESC",
                               (job["project_id"],)).fetchone()
+        channels = [tracks.out(t) for t in tracks.rows(conn, job["project_id"])]
     _update(job_id, status="running", progress=0.02, message="מתחילים")
     start = time.perf_counter()
-    rows = {"project": project, "backing": backing, "recordings": recordings, "source": source}
+    rows = {"project": project, "backing": backing, "recordings": recordings, "source": source,
+            "tracks": channels}
     runners = {"analysis": _run_analysis, "separate": _run_separate, "process": _run_process, "remix": _run_remix}
     try:
         result = runners[job["kind"]](job, rows)

@@ -1,3 +1,5 @@
+import type { TrackRole } from './api'
+
 export const formatTime = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
 /** m:ss.t - a singer needs tenths of a second for an entry point. */
@@ -17,6 +19,13 @@ export const KIND_LABEL: Record<string, string> = {
   bridge: 'גשר',
   instrumental: 'קטע נגינה',
   outro: 'סיום',
+}
+
+export const ROLE_LABEL: Record<TrackRole, string> = {
+  lead: 'זמר',
+  harmony: 'קול שני',
+  choir: 'מקהלה',
+  accompaniment: 'ליווי',
 }
 
 export const KIND_ORDER = ['intro', 'verse', 'chorus', 'bridge', 'instrumental', 'outro'] as const

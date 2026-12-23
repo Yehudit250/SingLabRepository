@@ -98,6 +98,23 @@ The Rubik font (`@fontsource-variable/rubik`, OFL licence) is bundled with the s
   - A change in timing deletes existing takes, because they no longer line up with the music. A rename or split alone keeps them.
   - `POST /projects/{id}/structure/detect` redetects the parts.
 
+## Channels
+
+Every singer, second voice, choir or accompaniment part has its own channel (`tracks` table, `backend/app/tracks.py`, up to 16 per song). Songs from before channels are migrated on startup.
+
+- The recording page opens a channel per singer, plus channels for `harmony`, `choir` and `accompaniment`.
+- **Any part, on its own**: choose a song part or drag the red lines, then record. Playback starts up to 4 seconds earlier as a lead-in and stops at the chosen end. The other channels are heard while recording.
+- A take is stored with its `play_from`, `start` and `end` (song seconds). Where takes of a channel overlap, the newer one is heard; an older take that is completely covered is deleted.
+- Volume, pan and mute only need a re-mix. Changing the role or the tuning switch needs a full run. Accompaniment is aligned and mixed, but not cleaned or tuned.
+- Missing verses and choruses are filled only where no lead singer sang. The user can decide for every part (`fill_overrides`: `[[part start, start of the part to copy, or -1]]`); a chosen copy also replaces what was sung there. Correcting part names or borders after recording leads to a full processing run.
+- `POST /projects/{id}/tracks`, `PATCH` / `DELETE /projects/{id}/tracks/{trackId}`.
+
+`harmony_ranges` and `choir_ranges` (lists of `[start, end]`, empty = whole song) limit the automatic harmony and choir to chosen parts. They are cleared when the song is rearranged.
+
+## Key detection
+
+`analysis.py` measures one band per semitone, against the neighbouring bands, and also the song's tuning relative to A=440 (`key.tuning`), which pitch correction follows. `KEY_VERSION` marks the result: a song analysed by an older version gets its key and chords detected again on its next processing run.
+
 ## Vocal effects and fast re-mix
 
 The result page has an effects rack with presets (טבעי, חם ועמוק, בהיר ומודרני, אולם, וינטג׳) and these settings:
@@ -143,7 +160,7 @@ Login is a name and a password, without e-mail (`backend/app/auth.py`).
 
 ## Group recording
 
-The result page has an invite link (`/join/{projectId}`). Friends need no account: the link opens only the backing track and sending a take (`/join/...` in the API). Each friend records over the backing track, and "עדכון התוצאה" merges all voices, each aligned separately. Browsers allow the microphone only on `localhost` or HTTPS, so friends on other computers need the site deployed over HTTPS.
+The result page has an invite link (`/join/{projectId}`). Friends need no account: the link opens only the backing track and sending a take (`/join/...` in the API). Each friend records over the backing track, and "עדכון התוצאה" merges all voices, each aligned separately, in a channel of their own. Browsers allow the microphone only on `localhost` or HTTPS, so friends on other computers need the site deployed over HTTPS.
 
 ## Data
 

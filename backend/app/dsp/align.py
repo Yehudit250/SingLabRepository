@@ -51,7 +51,7 @@ def crop_to_backing(recording: np.ndarray, offset_ms: float, length: int, sr: in
     if start >= 0:
         out = recording[start: start + length]
     else:
-        out = np.concatenate([np.zeros(-start, dtype=np.float32), recording[: length + start]])
+        out = np.concatenate([np.zeros(-start, dtype=np.float32), recording[: max(0, length + start)]])[:length]
     if len(out) < length:
         out = np.pad(out, (0, length - len(out)))
     return out.astype(np.float32)

@@ -21,7 +21,23 @@ export type Asset = {
   duration_seconds: number | null
   created_at: string
   data_url: string
-  meta: { hint_ms?: number; singer?: string; lead?: boolean } | null
+  /** Recordings: the channel, and the song range (seconds) this take covers. */
+  meta: { hint_ms?: number; track?: string; play_from?: number; start?: number; end?: number } | null
+}
+
+export type TrackRole = 'lead' | 'harmony' | 'choir' | 'accompaniment'
+/** A channel: one singer, second voice, choir or accompaniment, with takes for any parts of the song. */
+export type Track = {
+  id: string
+  name: string
+  role: TrackRole
+  volume: number
+  pan: number
+  muted: boolean
+  /** Automatic pitch correction. */
+  tune: boolean
+  /** Recorded by an invited friend. */
+  guest: boolean
 }
 
 export type Chord = { start: number; end: number; name: string; root: number | null; tones: number[] }
@@ -60,13 +76,18 @@ export type Settings = {
   noise_reduction: number
   harmony_voices: number
   harmony_volume: number
+  /** Parts of the song (seconds) with automatic harmony. Empty: the whole song. */
+  harmony_ranges: [number, number][]
   vocal_db: number
   backing_volume: number
   reverb: number
   /** Copy the recorded verse / chorus into the other verses / choruses. */
   fill_sections: 'all' | 'chorus' | 'off'
+  /** The user's own decision for single parts: [part start, start of the part to copy, or -1 for no copy]. */
+  fill_overrides: [number, number][]
   choir_voices: number
   choir_volume: number
+  choir_ranges: [number, number][]
   /** Vocal effects: compressor / warmth 0..1, EQ bands in dB (-6..+6). */
   compressor: number
   warmth: number
@@ -91,7 +112,7 @@ export type ProcessResult = {
   fixes: string[]
   tips: string[]
   settings: Settings
-  singers: { name: string; quality: QualityReport; offset: { offset_ms: number; method: string } }[]
+  singers: { filled?: { start: number; from_start?: number }[]; name: string; quality: QualityReport; offset: { offset_ms: number; method: string } }[]
   cost: { compute_seconds: number; song_seconds: number; realtime_factor: number }
   outputs: Record<string, string>
   rejected?: boolean
@@ -112,6 +133,7 @@ export type Job = {
 
 export type ProjectDetail = Project & {
   assets: Asset[]
+  tracks: Track[]
   analysis: Analysis | null
   settings: Settings
   latest_job: Job | null

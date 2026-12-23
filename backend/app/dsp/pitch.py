@@ -73,6 +73,12 @@ def track_pitch(x: np.ndarray, sr: int = SR, fmin: float = 70, fmax: float = 100
         for factor in (2.0, 0.5):
             jump = voiced & (med > 0) & (np.abs(np.log2(safe * factor / np.maximum(med, 1e-6))) < 0.1)
             f0[jump] *= factor
+        # Longer slips to the octave below / above: compare with the notes around (0.6 s of singing). Shifting a
+        # voice whose pitch was taken an octave too low makes it sound deep and rough.
+        around = median_filter(f0[voiced], size=61, mode="nearest")
+        octaves = np.log2(f0[voiced] / around)
+        slip = np.abs(np.abs(octaves) - 1) < 0.12
+        f0[voiced] = np.where(slip, f0[voiced] * 2.0 ** -np.sign(octaves), f0[voiced])
     voiced = f0 > 0
     edges = np.diff(np.concatenate([[0], voiced.astype(int), [0]]))
     for s, e in zip(np.nonzero(edges == 1)[0], np.nonzero(edges == -1)[0]):
@@ -96,7 +102,8 @@ def plan_correction(times: np.ndarray, f0: np.ndarray, analysis: dict, strength:
     chords = analysis["chords"]
     scale = set(key["scale"])
     voiced = f0 > 0
-    midi = np.where(voiced, _midi(f0), 0.0)
+    # Measured against the song's own tuning: a backing 30 cents above A=440 needs a voice 30 cents above it too.
+    midi = np.where(voiced, _midi(f0) - key.get("tuning", 0.0), 0.0)
     slow = np.zeros_like(midi)
     target = np.zeros_like(midi)
     for s, e in _voiced_runs(voiced):

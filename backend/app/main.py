@@ -11,10 +11,10 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 
-from . import auth, db, worker
-from .dsp import arrange, audio_io, pipeline, separation, structure
+from . import auth, db, tracks, worker
+from .dsp import analysis as song_analysis, arrange, audio_io, pipeline, separation, structure
 from .schemas import (ArrangeRequest, AssetOut, JobOut, ProcessSettings, ProjectCreate, ProjectDetail, ProjectOut,
-                      ProjectUpdate)
+                      ProjectUpdate, TrackCreate, TrackOut, TrackUpdate)
 
 MAX_SONG_SECONDS = float(os.environ.get("SINGLAB_MAX_SONG_SECONDS", 420))
 RETENTION_DAYS = float(os.environ.get("SINGLAB_RETENTION_DAYS", 7))
@@ -119,6 +119,7 @@ def create_project(payload: ProjectCreate, request: Request) -> dict:
     with database() as conn:
         conn.execute("INSERT INTO projects(id,user_id,name,description,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                      (pid, request.state.user_id, payload.name, payload.description, "draft", stamp, stamp))
+        tracks.create(conn, pid)
         return project_out(get_project(conn, pid))
 
 
@@ -137,8 +138,9 @@ def read_project(project_id: str) -> dict:
         row = get_project(conn, project_id)
         assets = conn.execute("SELECT * FROM assets WHERE project_id=? ORDER BY created_at", (project_id,)).fetchall()
         job = conn.execute("SELECT * FROM jobs WHERE project_id=? ORDER BY created_at DESC LIMIT 1", (project_id,)).fetchone()
+        channels = [tracks.out(t) for t in tracks.rows(conn, project_id)]
     cover = next((a["id"] for a in assets if a["kind"] == "cover"), None)
-    return {**project_out(row, cover), "assets": [asset_out(a) for a in assets],
+    return {**project_out(row, cover), "assets": [asset_out(a) for a in assets], "tracks": channels,
             "analysis": json.loads(row["analysis_json"]) if row["analysis_json"] else None,
             "settings": {**pipeline.DEFAULT_SETTINGS, **(json.loads(row["settings_json"]) if row["settings_json"] else {})},
             "latest_job": job_out(job) if job else None}
@@ -264,21 +266,104 @@ async def upload_song(project_id: str, file: UploadFile = File(...),
 app.post("/projects/{project_id}/uploads", response_model=AssetOut, status_code=201)(upload_backing)
 
 
-@app.post("/projects/{project_id}/recordings", response_model=AssetOut, status_code=201)
-async def upload_recording(project_id: str, file: UploadFile = File(...), hint_ms: float = Form(0.0),
-                           singer: str = Form(""), lead: bool = Form(True), replace: bool = Form(True)) -> dict:
-    """hint_ms: where the backing started inside this recording + estimated latency (from the browser)."""
-    singer = singer.strip()[:60]
+def _recordings(conn: sqlite3.Connection, project_id: str, track_id: str) -> list[sqlite3.Row]:
+    found = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind='recording' ORDER BY created_at",
+                         (project_id,)).fetchall()
+    return [r for r in found if tracks.clip(r)["track"] == track_id]
+
+
+def _takes_changed(conn: sqlite3.Connection, project_id: str) -> None:
+    """The finished song no longer matches the takes: the next processing must be a full one."""
+    left = conn.execute("SELECT 1 FROM assets WHERE project_id=? AND kind='recording'", (project_id,)).fetchone()
+    touch(conn, project_id, "recorded" if left else "backing")
+
+
+async def _save_take(project_id: str, track_id: str, file: UploadFile, hint_ms: float, play_from: float,
+                     start: float, end: float | None) -> dict:
+    if not 0 <= play_from <= start or (end is not None and end - start < 0.3):
+        raise HTTPException(status_code=422, detail="טווח ההקלטה אינו תקין")
+    meta = {"hint_ms": hint_ms, "track": track_id, "play_from": play_from, "start": start}
+    if end is not None:
+        meta["end"] = end
+    asset = await save_upload(project_id, "recording", file, meta)
     with database() as conn:
-        get_project(conn, project_id)
-    asset = await save_upload(project_id, "recording", file, {"hint_ms": hint_ms, "singer": singer, "lead": lead})
-    with database() as conn:
-        if replace:  # a new take from the same singer replaces their previous one
-            rows = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind='recording' AND id!=?",
-                                (project_id, asset["id"])).fetchall()
-            _remove_assets(conn, [r for r in rows if json.loads(r["meta_json"] or "{}").get("singer", "") == singer])
+        takes = _recordings(conn, project_id, track_id)
+        new = next(tracks.clip(r) for r in takes if r["id"] == asset["id"])
+        # Older takes of this channel that are completely covered by the new one can never be heard again.
+        _remove_assets(conn, [r for r in takes if r["id"] != asset["id"] and tracks.clip(r)["start"] >= new["start"] - 0.05
+                              and tracks.clip(r)["end"] <= new["end"] + 0.05])
         touch(conn, project_id, "recorded")
     return asset
+
+
+@app.post("/projects/{project_id}/recordings", response_model=AssetOut, status_code=201)
+async def upload_recording(project_id: str, file: UploadFile = File(...), hint_ms: float = Form(0.0),
+                           track: str = Form(""), play_from: float = Form(0.0), start: float = Form(0.0),
+                           end: float | None = Form(None)) -> dict:
+    """A take for one channel, covering start..end (song seconds).
+
+    play_from: the song position where playback began (earlier than start: a lead-in).
+    hint_ms: when playback began inside this recording + estimated latency (from the browser).
+    """
+    with database() as conn:
+        get_project(conn, project_id)
+        track_id = get_track(conn, project_id, track)["id"] if track else tracks.rows(conn, project_id)[0]["id"]
+    return await _save_take(project_id, track_id, file, hint_ms, play_from, start, end)
+
+
+# ---------- channels ----------
+
+def get_track(conn: sqlite3.Connection, project_id: str, track_id: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM tracks WHERE id=? AND project_id=?", (track_id, project_id)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="הערוץ לא נמצא")
+    return row
+
+
+TOO_MANY = f"אפשר לפתוח עד {tracks.MAX_TRACKS} ערוצים בשיר"
+
+
+@app.post("/projects/{project_id}/tracks", response_model=TrackOut, status_code=201)
+def create_track(project_id: str, payload: TrackCreate) -> dict:
+    with database() as conn:
+        get_project(conn, project_id)
+        try:
+            row = tracks.create(conn, project_id, payload.role, payload.name)
+        except tracks.TooManyTracks as exc:
+            raise HTTPException(status_code=409, detail=TOO_MANY) from exc
+        touch(conn, project_id)
+        return tracks.out(row)
+
+
+@app.patch("/projects/{project_id}/tracks/{track_id}", response_model=TrackOut)
+def update_track(project_id: str, track_id: str, payload: TrackUpdate) -> dict:
+    changes = {k: int(v) if isinstance(v, bool) else v
+               for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    with database() as conn:
+        old = get_track(conn, project_id, track_id)
+        if changes:
+            conn.execute(f"UPDATE tracks SET {', '.join(f'{k}=?' for k in changes)} WHERE id=?", (*changes.values(), track_id))
+            # Volume, pan and mute only need a re-mix; role and tuning change the processed voice itself.
+            if any(k in changes and changes[k] != old[k] for k in ("role", "tune")) and _recordings(conn, project_id, track_id):
+                _takes_changed(conn, project_id)
+            else:
+                touch(conn, project_id)
+        return tracks.out(get_track(conn, project_id, track_id))
+
+
+@app.delete("/projects/{project_id}/tracks/{track_id}", status_code=204)
+def delete_track(project_id: str, track_id: str) -> None:
+    with database() as conn:
+        get_track(conn, project_id, track_id)
+        if len(tracks.rows(conn, project_id)) == 1:
+            raise HTTPException(status_code=409, detail="צריך להישאר לפחות ערוץ אחד")
+        takes = _recordings(conn, project_id, track_id)
+        if takes:
+            _ensure_not_busy(conn, project_id)
+            _remove_assets(conn, takes)
+        conn.execute("DELETE FROM tracks WHERE id=?", (track_id,))
+        if takes:
+            _takes_changed(conn, project_id)
 
 
 # ---------- invited friends (no account) ----------
@@ -292,7 +377,7 @@ GUEST_KINDS = ("backing", "guide")
 def read_invite(project_id: str) -> dict:
     project = read_project(project_id)
     assets = [{**a, "data_url": f"/join/{project_id}{a['data_url']}"} for a in project["assets"] if a["kind"] in GUEST_KINDS]
-    return {**project, "description": "", "cover_url": None, "assets": assets, "latest_job": None}
+    return {**project, "description": "", "cover_url": None, "assets": assets, "tracks": [], "latest_job": None}
 
 
 @app.get("/join/{project_id}/assets/{asset_id}/data")
@@ -306,10 +391,18 @@ def invite_asset_data(project_id: str, asset_id: str) -> FileResponse:
 
 @app.post("/join/{project_id}/recordings", response_model=AssetOut, status_code=201)
 async def upload_friend_recording(project_id: str, file: UploadFile = File(...), hint_ms: float = Form(0.0),
-                                  singer: str = Form("")) -> dict:
-    if not singer.strip():  # an empty name marks the project owner's own take
+                                  singer: str = Form(""), play_from: float = Form(0.0), start: float = Form(0.0),
+                                  end: float | None = Form(None)) -> dict:
+    singer = singer.strip()[:60]
+    if not singer:
         raise HTTPException(status_code=422, detail="יש לכתוב את השם שלך")
-    return await upload_recording(project_id, file, hint_ms, singer, lead=False, replace=True)
+    with database() as conn:
+        get_project(conn, project_id)
+        try:
+            track_id = tracks.guest_track(conn, project_id, singer)["id"]
+        except tracks.TooManyTracks as exc:
+            raise HTTPException(status_code=409, detail=TOO_MANY) from exc
+    return await _save_take(project_id, track_id, file, hint_ms, play_from, start, end)
 
 
 # ---------- song structure & arrangement ----------
@@ -348,7 +441,7 @@ def _apply_arrangement(project_id: str, sections: list[dict], order: list[int]) 
         backing_row, guide_row = _source_assets(conn, project_id)
     if backing_row is None:
         raise HTTPException(status_code=409, detail="אין פלייבק לפרויקט")
-    original = analysis.get("original") or {k: analysis.get(k) for k in TIMELINE_KEYS}
+    original = analysis.get("original") or {k: analysis.get(k) for k in (*TIMELINE_KEYS, "key_version")}
     duration = float(original.get("duration") or 0)
     # Validate: sorted, contiguous, covering the whole original song.
     if abs(sections[0]["start"]) > 0.05 or abs(sections[-1]["end"] - duration) > 0.6:
@@ -369,6 +462,7 @@ def _apply_arrangement(project_id: str, sections: list[dict], order: list[int]) 
     same_bounds = len(prev_sections) == len(sections) and all(
         abs(p["start"] - s["start"]) < 0.02 and abs(p["end"] - s["end"]) < 0.02 for p, s in zip(prev_sections, sections))
     removed = 0
+    before = analysis.get("structure")
     identity = order == list(range(len(sections)))
     arranged = analysis.get("original") is not None
     if identity and not arranged:
@@ -376,6 +470,7 @@ def _apply_arrangement(project_id: str, sections: list[dict], order: list[int]) 
         analysis.update({"structure": [dict(s) for s in sections], "source_sections": sections, "arrangement": order})
         with database() as conn:
             conn.execute("UPDATE projects SET analysis_json=?, updated_at=? WHERE id=?", (json.dumps(analysis), now(), project_id))
+            _parts_renamed(conn, project_id, before, analysis["structure"])
         return {"removed_recordings": 0}
     if identity and arranged:
         return _restore_original(project_id, analysis, sections, order)
@@ -387,6 +482,7 @@ def _apply_arrangement(project_id: str, sections: list[dict], order: list[int]) 
         analysis["arrangement"] = order
         with database() as conn:
             conn.execute("UPDATE projects SET analysis_json=?, updated_at=? WHERE id=?", (json.dumps(analysis), now(), project_id))
+            _parts_renamed(conn, project_id, before, analysis["structure"])
         return {"removed_recordings": 0}
 
     backing = audio_io.load(_asset_file(backing_row), mono=False)
@@ -423,6 +519,9 @@ def _apply_arrangement(project_id: str, sections: list[dict], order: list[int]) 
             to_delete.append(_asset_file(r))
         conn.execute("DELETE FROM assets WHERE project_id=? AND (kind='recording' OR kind LIKE 'out:%')", (project_id,))
         analysis.update({k: timeline[k] for k in TIMELINE_KEYS})
+        if original.get("key_version") != song_analysis.KEY_VERSION:
+            analysis.pop("key_version", None)  # chords of an older version: detected again when processing
+        _forget_ranges(conn, project_id)
         analysis.update({"structure": timeline["structure"], "original": original,
                          "source_sections": sections, "arrangement": order})
         conn.execute("UPDATE projects SET analysis_json=?, status='backing', updated_at=? WHERE id=?",
@@ -432,6 +531,24 @@ def _apply_arrangement(project_id: str, sections: list[dict], order: list[int]) 
         if path.parent.name.startswith("render-"):
             shutil.rmtree(path.parent, ignore_errors=True)
     return {"removed_recordings": removed}
+
+
+def _parts_renamed(conn: sqlite3.Connection, project_id: str, before: list | None, after: list) -> None:
+    """Verses and choruses are completed by their names and borders: a correction needs a full processing run."""
+    def shape(parts):
+        return [(p["kind"], round(p["start"], 2), round(p["end"], 2)) for p in parts or []]
+    if shape(before) != shape(after) and conn.execute(
+            "SELECT 1 FROM assets WHERE project_id=? AND kind='recording'", (project_id,)).fetchone():
+        touch(conn, project_id, "recorded")
+
+
+def _forget_ranges(conn: sqlite3.Connection, project_id: str) -> None:
+    """The timeline changed: the parts chosen for harmony, choir and copying now point at other places in the song."""
+    row = get_project(conn, project_id)
+    if row["settings_json"]:
+        settings = {**json.loads(row["settings_json"]), "harmony_ranges": [], "choir_ranges": [],
+                    "fill_overrides": []}
+        conn.execute("UPDATE projects SET settings_json=? WHERE id=?", (json.dumps(settings), project_id))
 
 
 def _restore_original(project_id: str, analysis: dict, sections: list[dict], order: list[int]) -> dict:
@@ -447,7 +564,8 @@ def _restore_original(project_id: str, analysis: dict, sections: list[dict], ord
                 shutil.rmtree(_asset_file(r).parent, ignore_errors=True)
         for kind in ("backing", "guide"):
             conn.execute("UPDATE assets SET kind=? WHERE project_id=? AND kind=?", (kind, project_id, f"{kind}_original"))
-        analysis.update({k: original.get(k) for k in TIMELINE_KEYS})
+        _forget_ranges(conn, project_id)
+        analysis.update({k: original.get(k) for k in (*TIMELINE_KEYS, "key_version")})
         analysis.update({"structure": [dict(s) for s in sections], "source_sections": sections, "arrangement": order})
         conn.execute("UPDATE projects SET analysis_json=?, status='backing', updated_at=? WHERE id=?",
                      (json.dumps(analysis), now(), project_id))
@@ -490,7 +608,11 @@ def detect_structure(project_id: str) -> dict:
 def delete_asset(asset_id: str) -> None:
     with database() as conn:
         row = find_asset(conn, asset_id)
+        if row["kind"] == "recording":
+            _ensure_not_busy(conn, row["project_id"])
         _remove_assets(conn, [row])
+        if row["kind"] == "recording":
+            _takes_changed(conn, row["project_id"])
 
 
 def find_asset(conn: sqlite3.Connection, asset_id: str) -> sqlite3.Row:
@@ -534,12 +656,13 @@ def process_project(project_id: str, settings: ProcessSettings | None = None) ->
             raise HTTPException(status_code=409, detail="יש להעלות פלייבק לפני העיבוד")
         if not conn.execute("SELECT 1 FROM assets WHERE project_id=? AND kind='recording'", (project_id,)).fetchone():
             raise HTTPException(status_code=409, detail="יש להקליט לפני העיבוד")
-        requested = (settings or ProcessSettings()).model_dump()
+        requested = (settings or ProcessSettings()).model_dump(mode="json")  # lists, as saved: compared below
         project = get_project(conn, project_id)
         previous = json.loads(project["settings_json"]) if project["settings_json"] else None
         mix_row = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind='out:mix'", (project_id,)).fetchone()
         # Only effects / levels changed and the processed voices are saved: a quick re-mix is enough.
-        quick = (previous is not None and mix_row is not None and project["status"] in ("ready", "exported")
+        analysis = json.loads(project["analysis_json"] or "{}")
+        quick = (previous is not None and analysis.get("key_version") == song_analysis.KEY_VERSION and mix_row is not None and project["status"] in ("ready", "exported")
                  and not pipeline.needs_full_process(previous, requested)
                  and pipeline.has_stems(_asset_file(mix_row).parent))
         if not quick:

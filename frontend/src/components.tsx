@@ -108,14 +108,15 @@ export function LevelMeter({ peak, rms }: { peak: number; rms: number }) {
 export function PartsLane({ parts, duration, active, onPick }: {
   parts: Section[]
   duration: number
-  active?: number
+  active?: number | number[]
   onPick?: (index: number) => void
 }) {
   const labels = sectionLabels(parts)
+  const chosen = Array.isArray(active) ? active : [active]
   return (
     <div className="parts-lane" dir="ltr">
       {parts.map((p, i) => (
-        <button key={i} type="button" className={`part part-${p.kind}${active === i ? ' active' : ''}`}
+        <button key={i} type="button" className={`part part-${p.kind}${chosen.includes(i) ? ' active' : ''}`} aria-pressed={onPick && chosen.includes(i)}
           style={{ left: `${(p.start / duration) * 100}%`, width: `${((p.end - p.start) / duration) * 100}%` }}
           title={labels[i]} onClick={(e) => { e.stopPropagation(); onPick?.(i) }} tabIndex={onPick ? 0 : -1}>
           <span>{labels[i]}</span>
@@ -218,7 +219,7 @@ export function Waveform({ data, position, duration, chords, sections, parts, la
   )
 }
 
-export function Slider({ label, value, onChange, min = 0, max = 1, step = 0.05, left, right, format }: {
+export function Slider({ label, value, onChange, min = 0, max = 1, step = 0.05, left, right, format, hint }: {
   label: string
   value: number
   onChange: (v: number) => void
@@ -228,6 +229,7 @@ export function Slider({ label, value, onChange, min = 0, max = 1, step = 0.05, 
   left?: string
   right?: string
   format?: (v: number) => string
+  hint?: string
 }) {
   return (
     <label className="slider" style={{ '--p': `${((value - min) / (max - min)) * 100}%` } as CSSProperties}>
@@ -237,6 +239,7 @@ export function Slider({ label, value, onChange, min = 0, max = 1, step = 0.05, 
       </div>
       <input type="range" dir="ltr" min={min} max={max} step={step} value={value} onChange={(e) => onChange(+e.target.value)} />
       {(left || right) && <div className="slider-ends"><span>{right}</span><span>{left}</span></div>}
+      {hint && <p className="slider-hint">{hint}</p>}
     </label>
   )
 }

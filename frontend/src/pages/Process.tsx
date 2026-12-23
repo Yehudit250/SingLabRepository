@@ -23,6 +23,13 @@ function stageIndex(message: string | null): number {
   return map.find(([k]) => message.includes(k))?.[1] ?? -1
 }
 
+/** Second voices that were really recorded replace the automatic one, unless the user already chose otherwise. */
+function firstSettings(project: ProjectDetail) {
+  const processed = project.assets.some((a) => a.kind === 'out:mix')
+  const recorded = project.tracks.some((t) => t.role === 'harmony' && project.assets.some((a) => a.meta?.track === t.id))
+  return !processed && recorded ? { ...project.settings, harmony_voices: 0 } : project.settings
+}
+
 export default function Process() {
   const { id } = useParams()
   const nav = useNavigate()
@@ -39,7 +46,7 @@ export default function Process() {
       // Resume a job that is still running instead of starting a new one.
       return last && last.kind === 'process' && (last.status === 'queued' || last.status === 'running')
         ? last
-        : postJson<Job>(`/projects/${id}/process`, project.settings)
+        : postJson<Job>(`/projects/${id}/process`, firstSettings(project))
     })()
     const run = async () => {
       try {
