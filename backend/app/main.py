@@ -1,4 +1,5 @@
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -172,6 +173,52 @@ def delete_project(project_id: str) -> None:
     folder = (db.STORAGE_DIR / project_id).resolve()
     if folder.parent == db.STORAGE_DIR.resolve() and folder.exists():
         shutil.rmtree(folder)
+
+
+KEPT_IN_NEW_VERSION = ("backing", "guide", "backing_original", "guide_original", "cover")
+
+
+@app.post("/projects/{project_id}/restart", response_model=ProjectOut, status_code=201)
+def restart_project(project_id: str) -> dict:
+    """Sing the same song again from the beginning: a new version with the backing ready and nothing recorded.
+
+    The finished song stays as it is, so starting over never costs the user a recording.
+    """
+    with database() as conn:
+        project = get_project(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+        files = conn.execute(f"SELECT * FROM assets WHERE project_id=? AND kind IN ({','.join('?' * len(KEPT_IN_NEW_VERSION))})",
+                             (project_id, *KEPT_IN_NEW_VERSION)).fetchall()
+        names = {r["name"] for r in conn.execute("SELECT name FROM projects WHERE user_id=?", (project["user_id"],)).fetchall()}
+    if project["kind"] != "song" or not any(f["kind"] == "backing" for f in files):
+        raise HTTPException(status_code=409, detail="אין עדיין פלייבק לשיר הזה")
+    title = re.sub(r" \(גרסה \d+\)$", "", project["name"])
+    number = 2
+    while f"{title} (גרסה {number})" in names:
+        number += 1
+    pid, stamp = str(uuid.uuid4()), now()
+    source, folder = db.STORAGE_DIR / project_id, db.STORAGE_DIR / pid
+    try:
+        folder.mkdir(parents=True)
+        for row in files:  # also the file in the first key, so the key can still be changed
+            for path in {_asset_file(row), tracks.first_file(row, source)}:
+                shutil.copyfile(path, folder / path.name)
+        with database() as conn:
+            conn.execute("INSERT INTO projects(id,user_id,name,description,status,created_at,updated_at,kind,analysis_json) "
+                         "VALUES(?,?,?,?,?,?,?,?,?)",
+                         (pid, project["user_id"], f"{title} (גרסה {number})", project["description"], "backing", stamp, stamp,
+                          "song", project["analysis_json"]))
+            tracks.create(conn, pid)
+            cover = None
+            for row in files:
+                asset_id = str(uuid.uuid4())
+                cover = asset_id if row["kind"] == "cover" else cover
+                copied = {**{k: row[k] for k in row.keys()}, "id": asset_id, "project_id": pid}
+                conn.execute(f"INSERT INTO assets({','.join(copied)}) VALUES({','.join('?' * len(copied))})", tuple(copied.values()))
+            return project_out(get_project(conn, pid), cover)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 # ---------- audio files ----------

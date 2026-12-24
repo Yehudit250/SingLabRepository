@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Copy, Download, GraduationCap, Layers, Lightbulb, Mic, Pause, Play, SlidersHorizontal, Users, Wand2, ImageIcon } from 'lucide-react'
-import { api, downloadExport, fetchBytes, notify, pollJob, postJson, type Job, type ProcessResult, type ProjectDetail, type Settings, type Track } from '../api'
+import { Copy, Download, GraduationCap, Layers, Lightbulb, Mic, Pause, Play, RotateCcw, SlidersHorizontal, Users, Wand2, ImageIcon } from 'lucide-react'
+import { api, downloadExport, fetchBytes, notify, pollJob, postJson, type Job, type ProcessResult, type Project, type ProjectDetail, type Settings, type Track } from '../api'
 import { decode, MultiPlayer, peaks } from '../audio/engine'
 import { EffectsRack } from '../effects'
 import { CoverPicker, Header, Slider, Spinner, Stepper, Waveform } from '../components'
@@ -25,6 +25,7 @@ export default function Result() {
   const [duration, setDuration] = useState(0)
   const [busy, setBusy] = useState<Job | null>(null)
   const [exporting, setExporting] = useState('')
+  const [restarting, setRestarting] = useState(false)
   const [tracks, setTracks] = useState<Track[]>([])
   const { update: updateTrack, flush: flushTracks } = useTracks(id, setTracks)
   const player = useRef<MultiPlayer | null>(null)
@@ -138,6 +139,20 @@ export default function Result() {
     }
   }
 
+  const startOver = async () => {
+    player.current?.pause()
+    setPlaying(false)
+    setRestarting(true)
+    try {
+      const fresh = await postJson<Project>(`/projects/${id}/restart`, {})
+      notify('מתחילים מחדש עם אותו פלייבק. השיר המוכן נשמר ב"השירים שלי"')
+      nav(`/project/${fresh.id}/record`)
+    } catch (e) {
+      notify((e as Error).message, 'error')
+      setRestarting(false)
+    }
+  }
+
   const inviteLink = `${location.origin}/join/${id}`
   const copyInvite = async () => {
     try {
@@ -158,6 +173,9 @@ export default function Result() {
     <>
       <Header eyebrow="השיר המוכן" title={project?.name ?? 'טוען…'}>
         <button className="secondary" onClick={() => nav(`/project/${id}/record`)}><Mic />ערוצים והקלטות</button>
+        <button className="secondary" onClick={startOver} disabled={restarting || !!busy || !ready} title="אותו פלייבק, בלי ההקלטות. השיר המוכן נשאר שמור">
+          {restarting ? <Spinner /> : <RotateCcw />}להתחיל מהתחלה
+        </button>
       </Header>
       <Stepper current={3} />
 
