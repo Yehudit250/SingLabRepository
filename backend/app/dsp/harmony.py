@@ -9,6 +9,7 @@ from .pitch import HOP_S, _voiced_runs, psola_shift
 VOICES = {
     "above": (3, 9),    # a chord tone 3..9 semitones above the melody (usually a third)
     "below": (-9, -3),  # a chord tone 3..9 semitones below
+    "sixth": (-9, -8),  # only as an idea for a second singer
 }
 
 

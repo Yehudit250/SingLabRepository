@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, Headphones, Layers, Mic, Minus, Pause, Play, Plus, RotateCcw, Save, Square, Timer, Volume2, X } from 'lucide-react'
-import { api, fetchBytes, notify, upload, type Analysis, type Asset, type ProjectDetail, type Section, type Track, type TrackRole, type VocalEntry } from '../api'
+import { ArrowLeft, Copy, Headphones, KeyRound, Layers, Mic, Scissors, Tag, Trash2, Minus, Pause, Play, Plus, RotateCcw, Save, Square, Timer, Volume2, X } from 'lucide-react'
+import { api, fetchBytes, notify, postJson, upload, type Analysis, type Asset, type ProjectDetail, type Section, type SectionKind, type Track, type TrackRole, type VocalEntry } from '../api'
 import { audioContext, cutRange, decode, encodeWav, joinTakes, listMicrophones, Microphone, peaks, SongPlayer, toDb, type Layer, type Level, type Segment } from '../audio/engine'
 import { Header, LevelMeter, PartsLane, Slider, Spinner, Stepper, TimeField, Waveform } from '../components'
-import { entryDescription, formatPrecise, formatTime, ROLE_LABEL, sectionLabels } from '../format'
+import { entryDescription, formatPrecise, formatTime, KIND_LABEL, ROLE_LABEL, sectionLabels } from '../format'
 import { TrackRow, useTracks } from '../tracks'
+import { piecesOf, placeFor, type Drop, type Piece } from '../copying'
+import { SecondVoiceIdeas, type Heard } from '../ideas'
 
 type Phase = 'setup' | 'check-silence' | 'check-sing' | 'ready' | 'countdown' | 'recording' | 'review' | 'saving' | 'done'
 type Range = { start: number; end: number }
@@ -101,6 +103,12 @@ export default function Record({ friend = false }: { friend?: boolean }) {
   const [ownSegments, setOwnSegments] = useState<Segment[]>([]) // what a friend already sent from this page
   const [lastEnd, setLastEnd] = useState<number | null>(null) // where the last saved recording stopped
   const [chosenRange, setRange] = useState<Range | null>(null)
+  const [drag, setDrag] = useState<{ take: Asset; track: string; drop: Drop } | null>(null) // a recording on its way to another place
+  const [picked, setPicked] = useState<{ take: Asset; piece: Piece } | null>(null)
+  const [copying, setCopying] = useState(false)
+  const [idea, setIdea] = useState<Heard | null>(null)
+  const [ideaPlays, setIdeaPlays] = useState(false)
+  const [ideaVol, setIdeaVol] = useState(0.8)
   const { update: updateTrack, add: addTrack, remove: removeTrack } = useTracks(id, setTracks)
 
   const mic = useRef<Microphone | null>(null)
@@ -111,6 +119,8 @@ export default function Record({ friend = false }: { friend?: boolean }) {
   const stopping = useRef(false)
   const loading = useRef(new Set<string>())
   const waveBox = useRef<HTMLDivElement>(null)
+  const press = useRef<{ take: Asset; piece: Piece; x: number; y: number; lane: number; moved: boolean } | null>(null)
+  const justDragged = useRef(false)
   const levels = useRef<Level[]>([])
   const heard = useRef({ since: 0, peak: 0, rms: 0 })
 
@@ -218,7 +228,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
     const buffer = takes[a.id]
     if (a.meta?.track !== track.id || !buffer) return []
     const { start, end } = takeRange(a)
-    return [{ buffer, start, end, offset: (a.meta.hint_ms ?? 0) / 1000 + start - (a.meta.play_from ?? 0) }]
+    return [{ buffer, start, end, offset: (a.meta.hint_ms ?? 0) / 1000 + start - (a.meta.play_from ?? 0) - (a.meta.moved ?? 0) }]
   }))
 
   /** Everything that is heard. `replace`: this part of the selected channel is about to be sung again, or was just sung. */
@@ -230,6 +240,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
       const segments = replace && t.id === selected?.id ? [...cutRange(old, replace.start, replace.end), ...(fresh ? [fresh] : [])] : old
       return { id: t.id, level: t.muted ? 0 : t.volume, pan: t.pan, segments }
     }),
+    ...(idea && !fresh ? [{ id: 'idea', level: ideaVol, segments: [{ buffer: idea.buffer, start: idea.start, end: idea.end, offset: 0 }] }] : []),
   ]
 
   const songPlayer = () => (player.current ??= new SongPlayer())
@@ -237,6 +248,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
   const stopPreview = () => {
     player.current?.stop()
     setPlaying(false)
+    setIdeaPlays(false)
   }
 
   const togglePreview = () => {
@@ -258,6 +270,119 @@ export default function Record({ friend = false }: { friend?: boolean }) {
     setTime(at)
     if (playing) player.current!.play(layers(), at, duration)
   }
+
+  // ---------- ideas for a second voice ----------
+
+  const hearIdea = (h: Heard) => {
+    if (!backing) return
+    stopPreview()
+    setIdea(h)
+    const p = songPlayer()
+    p.onEnded = () => { setPlaying(false); setIdeaPlays(false); setTime(h.start) }
+    p.play([...layers().filter((l) => l.id !== 'idea'), { id: 'idea', level: ideaVol, segments: [{ buffer: h.buffer, start: h.start, end: h.end, offset: 0 }] }], h.start, h.end)
+    setPlaying(true)
+    setIdeaPlays(true)
+  }
+
+  const singIdea = async (h: Heard) => {
+    stopPreview()
+    const free = tracks.find((t) => t.role === 'harmony' && !takesOf(t).length) ?? await addTrack('harmony')
+    if (!free) return
+    setIdea(h)
+    setSelectedId(free.id)
+    setRange({ start: h.start, end: h.end })
+    setTime(h.start)
+    notify('הקול יישמע באוזניות בזמן ההקלטה. אפשר להאזין כמה פעמים, ואז להקליט')
+  }
+
+  // ---------- copying a recording to another place ----------
+
+  const beats = project?.analysis?.tempo.beats ?? []
+
+  const copyTake = async (take: Asset, track: string, drop: Drop) => {
+    stopPreview()
+    setCopying(true)
+    try {
+      const asset = await postJson<Asset>(`/projects/${id}/recordings/${take.id}/copy`, { ...drop.from, at: drop.start, track })
+      loading.current.add(asset.id)
+      const buffer = takes[take.id]
+      if (buffer) setTakes((all) => ({ ...all, [asset.id]: buffer })) // the same sound: no need to load it again
+      else loading.current.delete(asset.id)
+      setProject((p) => p && { ...p, assets: [...p.assets, asset] })
+      setTime(drop.start)
+      notify(drop.part !== null ? `הועתק ל${sectionLabels(project!.analysis!.structure!)[drop.part]}` : `הועתק ל־${formatPrecise(drop.start)}`)
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    } finally {
+      setCopying(false)
+    }
+  }
+
+  // ---------- cutting a recording, and naming the parts of the song ----------
+
+  const cutTrack = async (mode: 'split' | 'remove') => {
+    if (!selected) return
+    if (mode === 'remove' && !confirm(`למחוק מהערוץ "${selected.name}" את מה שהוקלט בין ${formatPrecise(range.start)} ל־${formatPrecise(range.end)}?`)) return
+    stopPreview()
+    setCopying(true)
+    try {
+      const left = await postJson<Asset[]>(`/projects/${id}/tracks/${selected.id}/cut`, mode === 'split' ? { mode, start: time } : { mode, ...range })
+      // Pieces are the same sound as the recording they came from: no need to load it again.
+      const known = new Map(recordings.filter((a) => takes[a.id]).map((a) => [a.meta?.source ?? a.id, takes[a.id]]))
+      const ready = left.flatMap((a): [string, AudioBuffer][] => { const b = known.get(a.meta?.source ?? a.id); return b ? [[a.id, b]] : [] })
+      for (const [key] of ready) loading.current.add(key)
+      setTakes((all) => ({ ...all, ...Object.fromEntries(ready) }))
+      setProject((p) => p && { ...p, assets: [...p.assets.filter((a) => a.kind !== 'recording' || a.meta?.track !== selected.id), ...left] })
+      setPicked(null)
+      notify(mode === 'split' ? 'ההקלטה נחתכה. עכשיו אפשר לגרור, למחוק או להקליט מחדש כל חלק בנפרד' : 'הקטע נמחק מההקלטה')
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    } finally {
+      setCopying(false)
+    }
+  }
+
+  const markPart = async (kind: SectionKind) => {
+    setCopying(true)
+    try {
+      const { structure } = await postJson<{ structure: Section[] }>(`/projects/${id}/parts`, { ...range, kind })
+      setProject((p) => p && { ...p, analysis: p.analysis && { ...p.analysis, structure } })
+      const middle = (range.start + range.end) / 2
+      const made = structure.findIndex((p) => p.start <= middle && middle < p.end)
+      if (made >= 0) {
+        setRange({ start: structure[made].start, end: structure[made].end })
+        notify(`הקטע סומן: ${sectionLabels(structure)[made]}`)
+      }
+      setPicked(null)
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    } finally {
+      setCopying(false)
+    }
+  }
+
+  const clipDown = (take: Asset, piece: Piece) => (e: React.PointerEvent) => {
+    justDragged.current = false
+    if (busy || copying || e.button !== 0) return
+    e.currentTarget.setPointerCapture(e.pointerId)
+    press.current = { take, piece, x: e.clientX, y: e.clientY, lane: e.currentTarget.closest('.track-lane')!.getBoundingClientRect().width, moved: false }
+  }
+  const clipMove = (e: React.PointerEvent) => {
+    const p = press.current
+    if (!p || (!p.moved && Math.hypot(e.clientX - p.x, e.clientY - p.y) < 6)) return
+    p.moved = justDragged.current = true
+    const perPixel = duration / p.lane
+    const wanted = p.piece.start + (e.clientX - p.x) * perPixel
+    const lane = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>('[data-track]')
+    setDrag({ take: p.take, track: lane?.dataset.track ?? p.take.meta!.track!, drop: placeFor(p.piece, wanted, project?.analysis?.structure ?? [], beats, duration, Math.max(1.5, 18 * perPixel)) })
+  }
+  const clipUp = () => {
+    const p = press.current
+    press.current = null
+    setDrag(null)
+    if (p?.moved && drag && (drag.track !== p.take.meta?.track || Math.abs(drag.drop.start - p.piece.start) > 0.3)) void copyTake(p.take, drag.track, drag.drop)
+  }
+  const clipCancel = () => { press.current = null; setDrag(null) }
 
   // ---------- choosing what to record ----------
 
@@ -304,6 +429,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
     try {
       await api(`/assets/${a.id}`, { method: 'DELETE' })
       setProject((p) => p && { ...p, assets: p.assets.filter((x) => x.id !== a.id) })
+      setPicked(null)
     } catch (e) {
       notify((e as Error).message, 'error')
     }
@@ -399,6 +525,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
 
   useEffect(() => { player.current?.setLevel('backing', monitorVol) }, [monitorVol])
   useEffect(() => { player.current?.setLevel('guide', guideVol) }, [guideVol])
+  useEffect(() => { player.current?.setLevel('idea', ideaVol) }, [ideaVol])
   useEffect(() => { for (const t of tracks) player.current?.setLevel(t.id, t.muted ? 0 : t.volume, t.pan) }, [tracks])
 
   const save = async () => {
@@ -458,6 +585,10 @@ export default function Record({ friend = false }: { friend?: boolean }) {
   const whole = range.start < 0.01 && range.end > duration - 0.01
   const activePart = parts?.findIndex((p) => Math.abs(p.start - range.start) < 0.05 && Math.abs(p.end - range.end) < 0.05)
   const recordLabel = friend ? 'התחלת הקלטה' : `הקלטה בערוץ "${selected?.name ?? ''}"`
+  const copyTargets = picked && parts ? parts.map((p, i) => ({ p, i })).filter(({ p }) => ['verse', 'chorus', 'bridge'].includes(p.kind) && !(p.start < picked.piece.end - 1 && p.end > picked.piece.start + 1)) : []
+  const sungHere = selected && !friend ? takesOf(selected).map(takeRange) : []
+  const canSplit = sungHere.some((r) => time > r.start + 0.3 && time < r.end - 0.3)
+  const canRemove = !whole && sungHere.some((r) => r.start < range.end && r.end > range.start)
   const pct = (t: number) => `${(t / (duration || 1)) * 100}%`
 
   if (phase === 'done') {
@@ -486,6 +617,7 @@ export default function Record({ friend = false }: { friend?: boolean }) {
                   {project.analysis.tempo.bpm && <span>קצב <b>{Math.round(project.analysis.tempo.bpm)}</b></span>}
                 </>
               ) : <span><Spinner /> מזהים סולם ואקורדים…</span>}
+              {!friend && project?.analysis && !busy && <Link className="ghost" to={`/project/${id}/backing`}><KeyRound />גבוה או נמוך לך? התאמת הסולם</Link>}
             </div>
             <time dir="ltr">{formatTime(time)} / {formatTime(duration)}</time>
           </div>
@@ -529,6 +661,15 @@ export default function Record({ friend = false }: { friend?: boolean }) {
             </>
           )}
 
+          {!friend && !busy && backing && project?.analysis && (
+            <div className="part-marker" role="group" aria-label="מה הקטע המסומן">
+              <span><Tag />{whole ? 'סמנו קטע בשיר, והחליטו מה הוא:' : <>הקטע המסומן (<b dir="ltr">{formatPrecise(range.start)} – {formatPrecise(range.end)}</b>) הוא:</>}</span>
+              {(['verse', 'chorus', 'bridge', 'instrumental', 'intro', 'outro'] as const).map((kind) => (
+                <button key={kind} className={`part-${kind}`} disabled={whole || copying} aria-pressed={activePart !== undefined && activePart >= 0 && parts![activePart].kind === kind} onClick={() => void markPart(kind)}>{KIND_LABEL[kind]}</button>
+              ))}
+            </div>
+          )}
+
           {!friend && phase !== 'recording' && phase !== 'countdown' && (
             <>
               <div className="tracks-bar">
@@ -547,25 +688,87 @@ export default function Record({ friend = false }: { friend?: boolean }) {
                 {tracks.map((t) => (
                   <TrackRow key={t.id} track={t} selected={t.id === selected?.id} disabled={busy} onSelect={() => setSelectedId(t.id)}
                     onUpdate={(patch) => updateTrack(t.id, patch)} onRemove={tracks.length > 1 ? () => void closeTrack(t) : undefined}>
-                    <div className="track-lane" dir="ltr">
+                    <div className="track-lane" dir="ltr" data-track={t.id}>
                       {takesOf(t).map((a) => {
                         const r = takeRange(a)
+                        const end = Math.min(duration, r.end)
+                        const pieces = piecesOf({ start: r.start, end }, parts ?? [])
                         return (
-                          <div key={a.id} className="clip" style={{ left: pct(r.start), width: pct(Math.min(duration, r.end) - r.start) }}
+                          <div key={a.id} className={`clip${a.meta?.moved ? ' copy' : ''}`} style={{ left: pct(r.start), width: pct(Math.min(duration, r.end) - r.start) }}
                             title={`${formatPrecise(r.start)} - ${formatPrecise(r.end)}`}>
-                            <button className="clip-pick" disabled={busy} title="לבחור בדיוק את הקטע הזה, כדי להקליט אותו שוב"
-                              onClick={() => { setSelectedId(t.id); pickRange(r) }}>{takes[a.id] ? formatTime(r.start + 0.05) : <Spinner />}</button>
+                            {pieces.map((piece, k) => {
+                              const inPart = parts?.findIndex((p) => p.start <= (piece.start + piece.end) / 2 && (piece.start + piece.end) / 2 < p.end) ?? -1
+                              return (
+                                <button key={k} className={`clip-pick${picked?.take.id === a.id && picked.piece.start === piece.start ? ' picked' : ''}`} disabled={busy}
+                                  style={{ flexGrow: piece.end - piece.start }} title="גוררים כדי להעתיק למקום נוסף. לחיצה בוחרת את הקטע"
+                                  onPointerDown={clipDown(a, piece)} onPointerMove={clipMove} onPointerUp={clipUp} onPointerCancel={clipCancel}
+                                  onClick={() => {
+                                    if (justDragged.current) { justDragged.current = false; return }
+                                    setSelectedId(t.id)
+                                    pickRange(piece)
+                                    setPicked({ take: a, piece })
+                                  }}>{takes[a.id] ? <span dir="rtl">{inPart >= 0 ? partLabels[inPart] : formatTime(piece.start + 0.05)}</span> : <Spinner />}</button>
+                              )
+                            })}
                             {!busy && <button aria-label="מחיקת ההקלטה" onClick={() => void removeTake(a)}><X /></button>}
                           </div>
                         )
                       })}
+                      {drag?.track === t.id && (
+                        <div className="clip ghost-clip" style={{ left: pct(drag.drop.start), width: pct(drag.drop.end - drag.drop.start) }}>
+                          <span dir="rtl">{drag.drop.part !== null ? partLabels[drag.drop.part] : formatPrecise(drag.drop.start)}</span>
+                        </div>
+                      )}
                       {t.id === selected?.id && <div className="lane-range" style={{ left: pct(range.start), width: pct(range.end - range.start) }} />}
                       <div className="lane-cursor" style={{ left: pct(time) }} />
                     </div>
                   </TrackRow>
                 ))}
               </div>
+              {recordings.length > 0 && !busy && (
+                <div className="range-actions cut-bar" role="group" aria-label="חיתוך ההקלטה">
+                  <button className="secondary" disabled={!canSplit || copying} onClick={() => void cutTrack('split')}><Scissors />לחתוך במקום הסמן ({formatPrecise(time)})</button>
+                  <button className="secondary" disabled={!canRemove || copying} onClick={() => void cutTrack('remove')}><Trash2 />למחוק מההקלטה את הקטע המסומן</button>
+                  <span className="slider-hint">החיתוך הוא בערוץ "{selected?.name}". לוחצים על הגל כדי להזיז את הסמן, וגוררים את הקווים האדומים כדי לסמן קטע.</span>
+                </div>
+              )}
+              {recordings.length > 0 && !busy && (
+                <p className="hint"><Copy /> רוצים לשמוע הקלטה גם במקום אחר? גוררים אותה לאורך השיר, או לערוץ אחר. היא נצמדת לבית, לפזמון או לקצב, והמקור נשאר במקומו. מחיקת ההעתק מחזירה את מה שהיה שם קודם.</p>
+              )}
+              {picked && !busy && copyTargets.length > 0 && (
+                <div className="range-actions" role="group" aria-label="העתקת הקטע שנבחר">
+                  <span className="fill-picked">להעתיק את הקטע שנבחר אל:</span>
+                  {copyTargets.map(({ p, i }) => (
+                    <button key={i} className="ghost" disabled={copying} onClick={() => {
+                      const home = parts!.find((x) => x.start <= (picked.piece.start + picked.piece.end) / 2 && (picked.piece.start + picked.piece.end) / 2 < x.end)
+                      void copyTake(picked.take, picked.take.meta!.track!, placeFor(picked.piece, p.start + picked.piece.start - (home?.start ?? picked.piece.start), parts!, beats, duration, 1.5))
+                    }}><Copy />{partLabels[i]}</button>
+                  ))}
+                  <button className="ghost" onClick={() => setPicked(null)}><X />ביטול</button>
+                </div>
+              )}
+              {project?.analysis && backing && !take && (
+                <SecondVoiceIdeas projectId={id!} parts={parts ?? []} range={range} playing={ideaPlays} heard={idea} disabled={busy}
+                  onHear={hearIdea} onStop={stopPreview} onSing={(h) => void singIdea(h)}
+                  onAdded={(track, asset) => {
+                    stopPreview()
+                    setIdea(null)
+                    setTracks((all) => (all.some((t) => t.id === track.id) ? all : [...all, track]))
+                    setProject((p) => p && { ...p, assets: [...p.assets, asset] })
+                  }} />
+              )}
             </>
+          )}
+
+          {idea && !ideaPlays && phase !== 'review' && (
+            <div className="entry-card compact">
+              <Headphones />
+              <div>
+                <p>באוזניות נשמע גם הרעיון <b>{idea.name}</b> ({formatTime(idea.start)} עד {formatTime(idea.end)}). הוא לא נכנס לשיר.</p>
+                <Slider label="עוצמת הרעיון" value={ideaVol} onChange={setIdeaVol} min={0} max={1.5} />
+                {!busy && <button className="ghost" onClick={() => { stopPreview(); setIdea(null) }}><X />לא להשמיע יותר</button>}
+              </div>
+            </div>
           )}
 
           {entry && phase !== 'recording' && phase !== 'countdown' && (
@@ -602,6 +805,19 @@ export default function Record({ friend = false }: { friend?: boolean }) {
           )}
 
           {phase === 'countdown' && <div className="countdown">{countdown}</div>}
+
+          {guideBuffer && (
+            <div className={`singer-guide${guideVol > 0 ? ' on' : ''}`}>
+              <label className="toggle">
+                <input type="checkbox" checked={guideVol > 0} onChange={(e) => setGuideVol(e.target.checked ? 0.5 : 0)} />
+                <span><b>לשמוע את הזמר המקורי תוך כדי ההקלטה</b><small>רק באוזניות: הוא לא נכנס לשיר שלך. בלי אוזניות המיקרופון יקלוט אותו.</small></span>
+              </label>
+              {guideVol > 0 && (
+                <Slider label="עוצמת הזמר המקורי" value={guideVol} onChange={setGuideVol} min={0.05} max={1}
+                  format={(v) => `${Math.round(v * 100)}%`} />
+              )}
+            </div>
+          )}
 
           <LevelMeter peak={level.peak} rms={level.rms} />
 
@@ -675,13 +891,6 @@ export default function Record({ friend = false }: { friend?: boolean }) {
             {devices.map((d, i) => <option key={d.deviceId} value={d.deviceId}>{d.label || `מיקרופון ${i + 1}`}</option>)}
           </select>
           <Slider label="עוצמת הפלייבק באוזניות" value={monitorVol} onChange={setMonitorVol} min={0} max={1} />
-          {guideBuffer && (
-            <>
-              <Slider label="קול מנחה (הזמר המקורי)" value={guideVol} onChange={setGuideVol} min={0} max={0.8}
-                format={(v) => (v === 0 ? 'כבוי' : `${Math.round((v / 0.8) * 100)}%`)} />
-              <p className="hint">רק עם אוזניות, אחרת הקול המקורי ייכנס להקלטה.</p>
-            </>
-          )}
           <p className="hint"><Volume2 /> בזמן ההקלטה מופיעים האקורד הנוכחי והבא, והנחיה לגבי עוצמת השירה.</p>
         </aside>
       </div>

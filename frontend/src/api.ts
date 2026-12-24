@@ -23,7 +23,7 @@ export type Asset = {
   created_at: string
   data_url: string
   /** Recordings: the channel, and the song range (seconds) this take covers. */
-  meta: { hint_ms?: number; track?: string; play_from?: number; start?: number; end?: number } | null
+  meta: { hint_ms?: number; track?: string; play_from?: number; start?: number; end?: number; moved?: number; source?: string } | null
 }
 
 export type TrackRole = 'lead' | 'harmony' | 'choir' | 'accompaniment'
@@ -88,7 +88,8 @@ export type Analysis = {
   duration: number
   /** Present when the backing was created from a full song: where the singing starts. */
   vocal_entry?: VocalEntry | null
-  source?: { name: string; stereo?: boolean }
+  /** engine "classic": the separation model could not run, so the weaker backup was used. */
+  source?: { name: string; stereo?: boolean; engine?: 'model' | 'classic' }
   /** Parts of the song on the current (possibly rearranged) timeline. */
   structure?: Section[]
   /** Parts of the original backing, and the order they are played in. */
@@ -96,6 +97,8 @@ export type Analysis = {
   arrangement?: number[]
   /** The original timeline, kept when the backing was shortened or lengthened. */
   original?: Timeline
+  /** Semitones from the key the song was uploaded in. */
+  transpose?: number
 }
 
 export type Settings = {
@@ -275,6 +278,9 @@ export const arrangeSong = (projectId: string, sections: Section[], order: numbe
     sections: sections.map(({ start, end, kind, group }) => ({ start, end, kind, group: group ?? null })),
     order,
   })
+
+/** An idea for a second voice next to the melody of one part of the song. */
+export type VoiceIdea = { key: string; name: string; text: string; low: string; high: string; low_midi: number; high_midi: number }
 
 export const detectStructure = (projectId: string) => postJson<ArrangeResult>(`/projects/${projectId}/structure/detect`, {})
 

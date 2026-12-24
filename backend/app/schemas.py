@@ -164,6 +164,41 @@ class TakeMove(BaseModel):
     start: float = Field(ge=0, le=7200)
 
 
+class TakeCopy(BaseModel):
+    """A piece of a take (start..end, song seconds) that should also be heard from `at`."""
+    model_config = ConfigDict(extra="forbid")
+    start: float = Field(ge=0, le=7200)
+    end: float = Field(gt=0, le=7200)
+    at: float = Field(ge=0, le=7200)
+    track: str = Field(max_length=60)
+
+
+class TrackCut(BaseModel):
+    """split: the takes of a channel are divided at `start`. remove: start..end is taken out of them."""
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["split", "remove"]
+    start: float = Field(ge=0, le=7200)
+    end: float | None = Field(default=None, gt=0, le=7200)
+
+
+class PartMark(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: float = Field(ge=0, le=7200)
+    end: float = Field(gt=0, le=7200)
+    kind: Literal["intro", "verse", "chorus", "bridge", "instrumental", "outro"]
+
+
+class SecondVoiceAdd(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: float = Field(ge=0, le=7200)
+    end: float = Field(gt=0, le=7200)
+
+
+class Transpose(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    semitones: int = Field(ge=-6, le=6)
+
+
 class ProjectDetail(ProjectOut):
     assets: list[AssetOut]
     tracks: list[TrackOut]

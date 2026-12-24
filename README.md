@@ -59,9 +59,19 @@ Heavy work runs on the server in a processing queue (`backend/app/worker.py`), o
 
 ## Backing track from a full song
 
-On "שיר חדש" choose "יש לי שיר מקורי". The server runs `separate` jobs (`backend/app/dsp/separation.py`) with plain signal processing. There is no AI model, no outside service and nothing to download: what is mixed to the exact middle of the stereo picture, inside the range of a voice, is taken out. A six-minute song takes well under a minute.
+On "שיר חדש" choose "יש לי שיר מקורי". The server runs `separate` jobs with two engines:
 
-It works best on stereo songs with a dry lead voice; some echo of the singer can remain. A mono song has no middle, so there the singer is only lowered a little and the page says so.
+- **Model** (`backend/app/dsp/separation_model.py`): the vocals network of [Demucs](https://pypi.org/project/demucs/), a trained model that runs on the server itself. Songs are not sent to any outside service. The model file (about 80 MB) is downloaded on the first song and kept in `backend/data/models`; after that no internet is needed. The backing track is the song minus the voice it finds.
+- **Classic** (`backend/app/dsp/separation.py`): plain signal processing. It is used only when the model cannot run, and the page then says so.
+
+How the classic engine works:
+
+1. Find where the lead singer stands in the stereo picture, also when slightly off the middle.
+2. Use L - R, which does not contain the singer, to tell which part of the middle belongs to instruments at the sides.
+3. Recognise bass, drums and other centred instruments by comparing moments where the music is alike, and keep them.
+4. Measure how the echo, delay and doubling of the singer spread in this song, and take them out of the sides too.
+
+It works best on stereo songs. Backing singers spread to the sides stay, traces of the lead can remain, and an instrument that plays a solo in the exact middle is lowered as well. A mono song has no L - R, so only repetition and the melody of the singer help; the result is weaker and the page says so. `SPREAD`, `TYPICAL` and `ECHO_FORCE` at the top of the file set the balance between less singer and more music.
 
 Outputs:
 - **backing**: drums, bass and other instruments, exportable as MP3/WAV.
@@ -104,9 +114,19 @@ Every singer, second voice, choir or accompaniment part has its own channel (`tr
 - A take is stored with its `play_from`, `start` and `end` (song seconds). Where takes of a channel overlap, the newer one is heard; an older take that is completely covered is deleted.
 - Volume, pan and mute only need a re-mix. Changing the role or the tuning switch needs a full run. Accompaniment is aligned and mixed, but not cleaned or tuned.
 - Missing verses and choruses are filled only where no lead singer sang. The user can decide for every part (`fill_overrides`: `[[part start, start of the part to copy, or -1]]`); a chosen copy also replaces what was sung there. Correcting part names or borders after recording leads to a full processing run.
+- **Copy by dragging**: a take, or the verse / chorus inside it, is dragged along its lane or to another channel (`frontend/src/copying.ts`, `POST /projects/{id}/recordings/{takeId}/copy`). It lines up with the same spot in another part, or with the beat. A copy is a take of its own with `moved` (seconds from where it was sung); deleting it brings back what was there before. On the result page the same is done with whole parts (`fill_overrides`).
+- **Cutting** (`POST /projects/{id}/tracks/{trackId}/cut`, `{mode: split | remove, start, end}`): the takes of a channel are divided at the cursor, or the marked piece is taken out. Pieces share the `source` recording; a plain cut is not audible.
+- **Naming the parts** (`POST /projects/{id}/parts`, `{start, end, kind}`): the user marks any piece of the song and says that it is a verse, a chorus... Borders move to the nearest beat. Music and takes stay as they are.
+- **Ideas for a second voice** (`dsp/ideas.py`, `GET /projects/{id}/second-voices?start=&end=`): thirds, a sixth and a held note, built from the lead take of that part, or from the original singer when nothing was recorded there. An idea can be learned with headphones while recording, or added as a channel (only from the user's own voice).
 - `POST /projects/{id}/tracks`, `PATCH` / `DELETE /projects/{id}/tracks/{trackId}`.
 
 `harmony_ranges` and `choir_ranges` (lists of `[start, end]`, empty = whole song) limit the automatic harmony and choir to chosen parts. They are cleared when the song is rearranged.
+
+## Key, and what to do while waiting
+
+- **Key by the singer** (`frontend/src/songkey.tsx`, `dsp/transpose.py`): the user sings a comfortable low and high note, the page compares them with the range of the song's melody and recommends a key. `POST /projects/{id}/transpose` (`{semitones}`, -6..6) moves the backing and guide without changing the tempo, always from the first file. Takes in the previous key are deleted, after a question. The range is kept only in the browser.
+- **Waiting room** (`frontend/src/waiting.tsx`): voice range, warm-up and a hit-the-note game, shown while a backing is made or a song is processed. It needs no backing track.
+- Work that a server restart cuts off starts over by itself (twice at most). Short jobs (`analysis`, `remix`) have a queue of their own.
 
 ## Narration
 

@@ -4,6 +4,8 @@ import { AlertTriangle, ArrowLeft, Download, Layers, Mic, Pause, Play, Timer, Wa
 import { api, downloadExport, fetchBytes, notify, pollJob, type Job, type ProjectDetail } from '../api'
 import { decode, MultiPlayer, peaks } from '../audio/engine'
 import { CoverPicker, Header, Spinner, Stepper, TimeField, Waveform } from '../components'
+import { SongKey } from '../songkey'
+import { WaitingRoom } from '../waiting'
 import { entryDescription, formatPrecise, formatTime } from '../format'
 
 export default function Backing() {
@@ -18,6 +20,8 @@ export default function Backing() {
   const [pos, setPos] = useState(0)
   const [length, setLength] = useState(0)
   const [exporting, setExporting] = useState('')
+  const [waiting, setWaiting] = useState(false) // the backing was made during this visit
+  const [practising, setPractising] = useState(false) // in the middle of an activity: it is not closed by itself
   const player = useRef<MultiPlayer | null>(null)
 
   const loadAudio = useCallback(async (p: ProjectDetail) => {
@@ -42,6 +46,7 @@ export default function Backing() {
       setProject(p)
       const last = p.latest_job
       if (last?.kind === 'separate' && (last.status === 'queued' || last.status === 'running')) {
+        setWaiting(true)
         const done = await pollJob(last.id, setJob, abort.signal)
         if (done.status !== 'completed') return
         p = await api<ProjectDetail>(`/projects/${id}`)
@@ -105,6 +110,17 @@ export default function Backing() {
   const duration = length || analysis?.duration || 0
   const hasGuide = project?.assets.some((a) => a.kind === 'guide')
 
+  const working = !!job && job.status !== 'completed'
+  const rekeyed = (p: ProjectDetail) => {
+    setPlaying(false)
+    player.current?.pause()
+    setReady(false)
+    setGuide(false)
+    setPos(0)
+    setProject(p)
+    loadAudio(p).catch((e) => notify((e as Error).message, 'error'))
+  }
+
   if (job && job.status === 'failed') {
     return (
       <div className="narrow">
@@ -122,7 +138,7 @@ export default function Backing() {
   return (
     <>
       <Header eyebrow="הפלייבק שלך" title={project?.name ?? 'טוען…'}>
-        {ready && (
+        {ready && !working && (
           <div className="header-actions">
             <button className="secondary" onClick={() => nav(`/project/${id}/arrange`)}><Layers />מבנה, קיצור והארכה</button>
             <button className="primary" onClick={() => nav(`/project/${id}/record`)}><Mic />המשך להקלטה<ArrowLeft /></button>
@@ -131,13 +147,23 @@ export default function Backing() {
       </Header>
       <Stepper current={0} />
 
-      {job && job.status !== 'completed' ? (
-        <section className="panel process-panel narrow">
+      {working || (waiting && practising) ? (
+        <div className="waiting-layout">
+        {!working ? (
+          <section className="panel waiting-ready" role="status">
+            <h2>הפלייבק מוכן!</h2>
+            <button className="primary" onClick={() => { setWaiting(false); setPractising(false) }}>להאזנה לפלייבק<ArrowLeft /></button>
+          </section>
+        ) : (
+        <section className="panel process-panel">
           <h2><Wand2 />יוצרים פלייבק מהשיר</h2>
-          <div className="progress big"><span style={{ width: `${job.progress * 100}%` }} /></div>
-          <p className="process-message"><Spinner /> {job.message}</p>
-          <p className="hint">האתר מנמיך את הזמר ומשאיר את הנגינה. זה לוקח בדרך כלל פחות מדקה.</p>
+          <div className="progress big"><span style={{ width: `${job!.progress * 100}%` }} /></div>
+          <p className="process-message"><Spinner /> {job!.message}</p>
+          <p className="hint">האתר מפריד את קול הזמר ומשאיר את הנגינה. זה לוקח כמה דקות, ואפשר לצאת מהדף ולחזור.</p>
         </section>
+        )}
+        <WaitingRoom onBusy={setPractising} />
+        </div>
       ) : (
         <div className="backing-layout">
           {entry ? (
@@ -163,8 +189,11 @@ export default function Backing() {
               <button type="button" className="ghost" onClick={() => void fixEntry(Math.round((player.current?.position ?? pos) * 100) / 100)}><Timer />בדיוק כאן, במקום שמתנגן</button>
             </section>
           )}
-          {analysis?.source?.stereo === false && (
-            <section className="panel entry-fix" role="status"><AlertTriangle /><span>השיר הוקלט במונו (אותו צליל בימין ובשמאל), ולכן הזמר ירד רק מעט. עדיף קובץ סטריאו או פלייבק מוכן.</span></section>
+          {analysis?.source?.engine === 'classic' && (
+            <section className="panel entry-fix" role="status"><AlertTriangle /><span>ההפרדה המלאה לא הצליחה לפעול בשרת, ולכן השתמשנו בשיטה פשוטה יותר והזמר עלול להישמע. כדאי להעלות את השיר שוב מאוחר יותר.</span></section>
+          )}
+          {analysis?.source?.stereo === false && analysis.source.engine !== 'model' && (
+            <section className="panel entry-fix" role="status"><AlertTriangle /><span>השיר הוקלט במונו (אותו צליל בימין ובשמאל), ולכן ההפרדה חלשה יותר והזמר עלול להישמע. עדיף קובץ סטריאו או פלייבק מוכן.</span></section>
           )}
           <section className="player-card">
             {ready ? (
@@ -189,6 +218,8 @@ export default function Backing() {
               </div>
             )}
           </section>
+
+          {ready && project && analysis && <SongKey project={project} onChanged={rekeyed} />}
 
           <div className="result-grid">
             {entry && entry.sections.length > 0 && (

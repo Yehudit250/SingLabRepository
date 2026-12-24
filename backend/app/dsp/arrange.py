@@ -179,3 +179,80 @@ def remap(original: dict, sections: list[dict], order: list[int], mapping) -> di
         structure.append({**sections[i], "start": round(d0, 3), "end": round(d0 + s1 - s0, 3), "source": i})
     duration = round(mapping[-1][2] + mapping[-1][1] - mapping[-1][0], 2) if mapping else 0.0
     return {"chords": merged, "tempo": tempo, "vocal_entry": vocal_entry, "structure": structure, "duration": duration}
+
+
+SHORT_REST = 4.0  # seconds; what is left of a part next to a marked one, and is too short to be a part itself
+
+
+def mark(sections: list[dict], order: list[int], start: float, end: float, kind: str) -> tuple[list[dict], list[int]]:
+    """The user says what start..end of the song is. -> (sections, order), playing exactly the same music.
+
+    Sections are places in the original song and may be played more than once: a repeat gets the same name.
+    """
+    sections = [dict(s) for s in sections]
+    order = list(order)
+
+    def places() -> list[tuple[int, float, float]]:
+        out, at = [], 0.0
+        for i in order:
+            length = sections[i]["end"] - sections[i]["start"]
+            out.append((i, at, at + length))
+            at += length
+        return out
+
+    def cut(t: float) -> None:
+        for i, a, b in places():
+            if a + 0.5 <= t <= b - 0.5:
+                middle = round(sections[i]["start"] + t - a, 3)
+                sections.insert(i + 1, {**sections[i], "start": middle})
+                sections[i] = {**sections[i], "end": middle}
+                moved = [k + 1 if k > i else k for k in order]
+                order[:] = [n for k in moved for n in ((k, k + 1) if k == i else (k,))]
+                return
+
+    def join(i: int) -> bool:
+        """Section i and the one after it become one, when they are always played one after the other."""
+        if i + 1 >= len(sections):
+            return False
+        pairs = [k + 1 < len(order) and order[k + 1] == i + 1 for k, n in enumerate(order) if n == i]
+        if not pairs or not all(pairs) or order.count(i + 1) != len(pairs):
+            return False
+        sections[i] = {**sections[i], "end": sections[i + 1]["end"]}
+        del sections[i + 1]
+        order[:] = [n - 1 if n > i else n for n in order if n != i + 1]
+        return True
+
+    cut(start)
+    cut(end)
+    chosen = {i for i, a, b in places() if start <= (a + b) / 2 <= end}
+    for i in chosen:
+        sections[i] = {**sections[i], "kind": kind, "group": None, "marked": True}
+    i = 0
+    while i < len(sections) - 1:
+        if not (sections[i].get("marked") and sections[i + 1].get("marked") and join(i)):
+            i += 1
+    # Crumbs on both sides go to the part beyond them.
+    i = 0
+    while i < len(sections):
+        s = sections[i]
+        crumb = not s.get("marked") and s["end"] - s["start"] < SHORT_REST
+        if crumb and i > 0 and i + 1 < len(sections) and sections[i + 1].get("marked") and not sections[i - 1].get("marked") and join(i - 1):
+            continue
+        if crumb and i > 0 and i + 1 < len(sections) and sections[i - 1].get("marked") and not sections[i + 1].get("marked"):
+            name = {k: sections[i + 1].get(k) for k in ("kind", "group")}
+            if join(i):
+                sections[i].update(name)
+        i += 1
+    for s in sections:
+        s.pop("marked", None)
+    return sections, order
+
+
+def timeline(sections: list[dict], order: list[int]) -> list[dict]:
+    """The parts in the order they are heard."""
+    out, at = [], 0.0
+    for i in order:
+        length = sections[i]["end"] - sections[i]["start"]
+        out.append({**sections[i], "start": round(at, 3), "end": round(at + length, 3), "source": i})
+        at += length
+    return out

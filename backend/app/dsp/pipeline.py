@@ -2,6 +2,7 @@
 
 import json
 import time
+from itertools import groupby
 from pathlib import Path
 from typing import Callable
 
@@ -204,11 +205,35 @@ def _time(seconds: float) -> str:
     return f"{int(seconds // 60)}:{int(seconds % 60):02d}"
 
 
+def _joined(clips: list[dict]) -> list[dict]:
+    """A recording that was cut without taking anything out is heard in one piece, with no fade at the cut."""
+    out: list[dict] = []
+    # Pieces of one take follow each other here (they are equally old), but not always in the order they are sung.
+    for (source, _), group in groupby(clips, key=lambda c: (c.get("source"), round(c.get("moved", 0), 4))):
+        if source is None:
+            out += group
+            continue
+        run: list[dict] = []
+        for clip in sorted(group, key=lambda c: c["start"]):
+            if run and abs(run[-1]["end"] - clip["start"]) < 1e-3:
+                run[-1] = {**run[-1], "end": clip["end"]}
+            else:
+                run.append(clip)
+        out += run
+    return out
+
+
 def _build_track(channel: dict, backing_mono: np.ndarray, strength: float) -> tuple[np.ndarray, dict]:
     """All the takes of one channel, each checked, aligned and cleaned on its own, joined on the song's timeline."""
     track = np.zeros(len(backing_mono), dtype=np.float32)
     report: dict = {}
-    for clip in channel["clips"]:
+    ready: dict[str, tuple] = {}
+    for clip in _joined(channel["clips"]):
+        source = clip.get("source")
+        if source in ready:
+            raw, zero = ready[source]
+            _place_clip(track, raw, zero - int(round(clip.get("moved", 0) * SR)), clip)
+            continue
         raw = audio_io.load(clip["path"], mono=True)
         q = quality.assess(raw, role=channel["role"])
         if q["level"] == "reject":
@@ -223,10 +248,21 @@ def _build_track(channel: dict, backing_mono: np.ndarray, strength: float) -> tu
         if channel["role"] != "accompaniment":  # the voice clean-up would damage an instrument
             heard = align.crop_to_backing(backing_mono[first:], -played_at * 1000 / SR, len(raw))
             raw, clean = cleanup.clean_vocal(raw, heard, strength)
-        _place_clip(track, raw, played_at - first, clip)
+        if source:
+            ready[source] = raw, played_at - first
+        # A copy is aligned and cleaned against the music it was sung to, and only then put in its new place.
+        _place_clip(track, raw, played_at - first - int(round(clip.get("moved", 0) * SR)), clip)
         if not report or len(q["problems"]) > len(report["quality"]["problems"]):
             report = {"quality": q, "offset": offset, "cleanup": clean}
     return track, report
+
+
+def excerpt(channel: dict, backing_path: Path, start: float, end: float) -> np.ndarray:
+    """What one channel sings between two moments of the song: aligned and cleaned, without effects."""
+    clips = [c for c in channel["clips"] if c["start"] < end and c["end"] > start]
+    backing = audio_io.load(backing_path, mono=True)
+    voice, _ = _build_track({**channel, "clips": clips}, backing, DEFAULT_SETTINGS["noise_reduction"])
+    return voice[int(start * SR): int(end * SR)]
 
 
 def _chosen_copies(overrides: list, sections: list[dict], leads: list[np.ndarray]) -> tuple[dict, set, list[str]]:

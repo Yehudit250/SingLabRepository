@@ -4,17 +4,19 @@ import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
+import numpy as np
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 
 from . import auth, db, tracks, worker
-from .dsp import analysis as song_analysis, arrange, audio_io, narration, pipeline, sounds, structure
-from .schemas import (ArrangeRequest, AssetOut, EntryUpdate, JobOut, MakeRoom, NarrationDoc, ProcessSettings, ProjectCreate, ProjectDetail, ProjectOut,
-                      ProjectUpdate, TakeMove, TrackCreate, TrackOut, TrackUpdate, Voice)
+from .dsp import SR, analysis as song_analysis, arrange, audio_io, ideas, narration, pipeline, sounds, structure, transpose
+from .schemas import (ArrangeRequest, AssetOut, EntryUpdate, JobOut, MakeRoom, NarrationDoc, PartMark, ProcessSettings, ProjectCreate, ProjectDetail, ProjectOut,
+                      ProjectUpdate, SecondVoiceAdd, TakeCopy, TakeMove, TrackCreate, TrackCut, TrackOut, TrackUpdate, Transpose, Voice)
 
 MAX_SONG_SECONDS = float(os.environ.get("SINGLAB_MAX_SONG_SECONDS", 420))
 MAX_NARRATION_SECONDS = worker.MAX_NARRATION_SECONDS
@@ -219,7 +221,9 @@ async def save_upload(project_id: str, kind: str, upload: UploadFile, meta: dict
 def _remove_assets(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> None:
     for row in rows:
         conn.execute("DELETE FROM assets WHERE id=?", (row["id"],))
-        (db.STORAGE_DIR / row["project_id"] / row["stored_name"]).unlink(missing_ok=True)
+        folder = db.STORAGE_DIR / row["project_id"]
+        (folder / row["stored_name"]).unlink(missing_ok=True)
+        tracks.first_file(row, folder).unlink(missing_ok=True)
 
 
 def _create_job(conn: sqlite3.Connection, project_id: str, kind: str, settings: dict | None = None) -> dict:
@@ -312,6 +316,272 @@ async def upload_recording(project_id: str, file: UploadFile = File(...), hint_m
         get_project(conn, project_id)
         track_id = get_track(conn, project_id, track)["id"] if track else tracks.rows(conn, project_id)[0]["id"]
     return await _save_take(project_id, track_id, file, hint_ms, play_from, start, end)
+
+
+@app.post("/projects/{project_id}/recordings/{take_id}/copy", response_model=AssetOut, status_code=201)
+def copy_take(project_id: str, take_id: str, payload: TakeCopy) -> dict:
+    """The same singing in one more place. It is a take of its own: deleting it brings back what was there before."""
+    with database() as conn:
+        project = get_project(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+        track_id = get_track(conn, project_id, payload.track)["id"]
+        row = find_asset(conn, take_id)
+        if row["project_id"] != project_id or row["kind"] != "recording" or project["kind"] != "song":
+            raise HTTPException(status_code=404, detail="ההקלטה לא נמצאה")
+        clip = tracks.clip(row)
+        song_end = float(json.loads(project["analysis_json"] or "{}").get("duration") or MAX_SONG_SECONDS)
+        start = max(payload.start, clip["start"])
+        length = min(min(payload.end, clip["end"]) - start, song_end - payload.at)
+        if length < 0.3:
+            raise HTTPException(status_code=422, detail="אין מקום להקלטה הזו כאן")
+        meta = {"hint_ms": clip["hint_ms"], "track": track_id, "play_from": clip["play_from"], "start": payload.at,
+                "end": payload.at + length, "moved": clip["moved"] + payload.at - start, "source": clip["source"]}
+        asset_id = _same_sound(conn, row, meta, now())
+        _takes_changed(conn, project_id)
+        return asset_out(find_asset(conn, asset_id))
+
+
+def _same_sound(conn: sqlite3.Connection, row: sqlite3.Row, meta: dict, stamp: str) -> str:
+    """One more take with the recording of `row`. Each has a file of its own, so each can be deleted alone."""
+    asset_id = str(uuid.uuid4())
+    name = f"{asset_id}{Path(row['stored_name']).suffix}"
+    shutil.copyfile(_asset_file(row), _asset_file(row).with_name(name))
+    conn.execute("""INSERT INTO assets(id,project_id,kind,original_name,stored_name,content_type,size_bytes,
+                    duration_seconds,created_at,meta_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                 (asset_id, row["project_id"], "recording", row["original_name"], name, row["content_type"],
+                  row["size_bytes"], row["duration_seconds"], stamp, json.dumps(meta)))
+    return asset_id
+
+
+SHORTEST_PIECE = 0.3
+
+
+@app.post("/projects/{project_id}/tracks/{track_id}/cut", response_model=list[AssetOut])
+def cut_track(project_id: str, track_id: str, payload: TrackCut) -> list[dict]:
+    """Divide the recordings of a channel, or take a piece out of them. -> the channel's takes afterwards."""
+    start = payload.start
+    end = start if payload.mode == "split" else payload.end
+    if end is None or (payload.mode == "remove" and end - start < 0.05):
+        raise HTTPException(status_code=422, detail="יש לסמן מה לחתוך")
+    with database() as conn:
+        if get_project(conn, project_id)["kind"] != "song":
+            raise HTTPException(status_code=404, detail="השיר לא נמצא")
+        _ensure_not_busy(conn, project_id)
+        get_track(conn, project_id, track_id)
+        done = 0
+        for row in _recordings(conn, project_id, track_id):
+            clip = tracks.clip(row)
+            if clip["end"] <= start or clip["start"] >= end and payload.mode == "remove" or clip["start"] >= start and payload.mode == "split":
+                continue
+            pieces = [(a, b) for a, b in ((clip["start"], min(start, clip["end"])), (max(end, clip["start"]), clip["end"]))
+                      if b - a >= SHORTEST_PIECE]
+            if payload.mode == "split" and len(pieces) < 2:
+                continue  # at the very edge: nothing to divide
+            done += 1
+            if not pieces:
+                _remove_assets(conn, [row])
+                continue
+            meta = {**json.loads(row["meta_json"]), "source": clip["source"]}
+            conn.execute("UPDATE assets SET meta_json=? WHERE id=?",
+                         (json.dumps({**meta, "start": pieces[0][0], "end": pieces[0][1]}), row["id"]))
+            for a, b in pieces[1:]:  # as old as the take it came from: what covered it still does
+                _same_sound(conn, row, {**meta, "start": a, "end": b}, row["created_at"])
+        if not done:
+            raise HTTPException(status_code=409, detail="אין כאן הקלטה לחתוך")
+        _takes_changed(conn, project_id)
+        return [asset_out(r) for r in _recordings(conn, project_id, track_id)]
+
+
+@app.post("/projects/{project_id}/parts")
+def mark_part(project_id: str, payload: PartMark) -> dict:
+    """The user decides what a piece of the song is (verse, chorus...). The music and the takes do not change."""
+    if payload.end - payload.start < 1:
+        raise HTTPException(status_code=422, detail="הקטע קצר מדי. סמנו לפחות שנייה אחת")
+    with database() as conn:
+        project = get_project(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+        analysis = json.loads(project["analysis_json"] or "null")
+        if not analysis:
+            raise HTTPException(status_code=409, detail="ניתוח השיר עוד לא הסתיים")
+        before = analysis.get("structure") or []
+        length = float((analysis.get("original") or analysis).get("duration") or 0)
+        sections = analysis.get("source_sections") or before or [{"start": 0.0, "end": length, "kind": "instrumental", "group": None}]
+        order = analysis.get("arrangement") or list(range(len(sections)))
+        beats = analysis["tempo"].get("beats") or []
+
+        def on_beat(t: float) -> float:  # copies are placed by the borders of parts, so these sit on the beat
+            nearest = min(beats, key=lambda b: abs(b - t), default=t)
+            return nearest if abs(nearest - t) < 0.3 else t
+
+        sections, order = arrange.mark(sections, order, on_beat(payload.start), on_beat(payload.end), payload.kind)
+        analysis.update({"source_sections": sections, "arrangement": order, "structure": arrange.timeline(sections, order)})
+        conn.execute("UPDATE projects SET analysis_json=?, updated_at=? WHERE id=?", (json.dumps(analysis), now(), project_id))
+        _parts_renamed(conn, project_id, before, analysis["structure"])
+    return {"structure": analysis["structure"]}
+
+
+# ---------- ideas for a second voice ----------
+
+@lru_cache(maxsize=4)
+def _melody(source: tuple, backing: Path, analysis_json: str, start: float, end: float) -> dict:
+    """The melody between two moments. `source`: the lead channel's takes, or the original singer's file."""
+    analysis = json.loads(analysis_json)
+    if isinstance(source[0], Path):
+        voice = audio_io.load(source[0], mono=True)[int(start * SR): int(end * SR)]
+        return ideas.listen(voice, start, analysis, 0.3)
+    channel = {"name": "", "role": "lead", "clips": [dict(c) for c in source]}
+    return ideas.listen(pipeline.excerpt(channel, backing, start, end), start, analysis, 0.7)
+
+
+def _song_melody(project_id: str, start: float, end: float) -> tuple[dict, dict, bool]:
+    """-> (melody, analysis, whether it was sung by the user)."""
+    if not 1 <= end - start <= ideas.LONGEST:
+        raise HTTPException(status_code=422, detail=f"בחרו חלק באורך של עד {int(ideas.LONGEST)} שניות")
+    with database() as conn:
+        project = get_project(conn, project_id)
+        found = {r["kind"]: r for r in conn.execute(
+            "SELECT * FROM assets WHERE project_id=? AND kind IN ('backing','guide')", (project_id,)).fetchall()}
+        leads = [t["id"] for t in tracks.rows(conn, project_id) if t["role"] == "lead"]
+        sources = [[tuple({**tracks.clip(r), "path": _asset_file(r)}.items()) for r in _recordings(conn, project_id, t)]
+                   for t in leads]
+    if not project["analysis_json"] or "backing" not in found:
+        raise HTTPException(status_code=409, detail="ניתוח השיר עוד לא הסתיים")
+    choices = [tuple(s) for s in sources if any(dict(c)["start"] < end - 1 and dict(c)["end"] > start + 1 for c in s)]
+    own = len(choices)
+    if "guide" in found:
+        choices.append((_asset_file(found["guide"]),))
+    for i, source in enumerate(choices):
+        try:
+            melody = _melody(source, _asset_file(found["backing"]), project["analysis_json"], start, end)
+            return melody, json.loads(project["analysis_json"]), i < own
+        except ideas.NoSinging:
+            continue
+        except pipeline.QualityError as exc:
+            raise HTTPException(status_code=409, detail="ההקלטה של הזמר הראשי לא ברורה מספיק כדי לבנות ממנה קול שני") from exc
+    raise HTTPException(status_code=409, detail="אין שירה בחלק הזה. הקליטו אותו קודם, ואז נציע קולות שניים שמתאימים לו")
+
+
+@app.get("/projects/{project_id}/second-voices")
+def second_voices(project_id: str, start: float, end: float) -> dict:
+    melody, analysis, own = _song_melody(project_id, start, end)
+    return {"own": own, "ideas": ideas.describe(melody, analysis)}
+
+
+def _second_voice(project_id: str, key: str, start: float, end: float) -> tuple[np.ndarray, bool]:
+    if key not in ideas.IDEAS:
+        raise HTTPException(status_code=404, detail="הרעיון לא נמצא")
+    melody, analysis, own = _song_melody(project_id, start, end)
+    return ideas.render(melody, analysis, key), own
+
+
+@app.get("/projects/{project_id}/second-voices/{key}")
+def hear_second_voice(project_id: str, key: str, start: float, end: float) -> Response:
+    voice, _ = _second_voice(project_id, key, start, end)
+    return Response(content=audio_io.flac_bytes(voice), media_type="application/octet-stream", headers=OPAQUE_HEADERS)
+
+
+@app.post("/projects/{project_id}/second-voices/{key}", status_code=201)
+def add_second_voice(project_id: str, key: str, payload: SecondVoiceAdd) -> dict:
+    """The idea itself becomes a channel. Only from the user's own voice, never from the original singer's."""
+    with database() as conn:
+        get_project(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+    voice, own = _second_voice(project_id, key, payload.start, payload.end)
+    if not own:
+        raise HTTPException(status_code=409, detail="כדי להוסיף את הקול לשיר צריך קודם להקליט את החלק הזה בקול שלך")
+    asset_id = str(uuid.uuid4())
+    path = db.STORAGE_DIR / project_id / f"{asset_id}.wav"
+    audio_io.save_wav(path, voice)
+    meta = {"hint_ms": 0, "play_from": payload.start, "start": payload.start, "end": payload.end}
+    try:
+        with database() as conn:
+            name = ideas.IDEAS[key][0]
+            track = next((t for t in tracks.rows(conn, project_id) if t["role"] == "harmony" and t["name"] == name), None) \
+                or tracks.create(conn, project_id, "harmony", name)
+            conn.execute("""INSERT INTO assets(id,project_id,kind,original_name,stored_name,content_type,size_bytes,
+                            duration_seconds,created_at,meta_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                         (asset_id, project_id, "recording", f"{name}.wav", path.name, "audio/wav", path.stat().st_size,
+                          len(voice) / SR, now(), json.dumps({**meta, "track": track["id"]})))
+            _takes_changed(conn, project_id)
+            return {"track": tracks.out(track), "asset": asset_out(find_asset(conn, asset_id))}
+    except tracks.TooManyTracks as exc:
+        path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=TOO_MANY) from exc
+
+
+# ---------- a key that suits the singer ----------
+
+@app.get("/projects/{project_id}/melody-range")
+def melody_range(project_id: str) -> dict:
+    """The lowest and highest notes of the song's melody in its original key; null when it is not known."""
+    with database() as conn:
+        project = get_project(conn, project_id)
+        analysis = json.loads(project["analysis_json"] or "{}")
+        guide = _source_assets(conn, project_id)[1]
+    if "melody" not in analysis and guide is not None and analysis:
+        found = ideas.vocal_range(audio_io.load(tracks.first_file(guide, db.STORAGE_DIR / project_id), mono=True))
+        base_key = json.loads(guide["meta_json"] or "{}").get("base_key", analysis.get("transpose", 0))
+        analysis["melody"] = found and {k: v - base_key for k, v in found.items()}
+        with database() as conn:
+            fresh = json.loads(get_project(conn, project_id)["analysis_json"] or "{}")
+            conn.execute("UPDATE projects SET analysis_json=? WHERE id=?",
+                         (json.dumps({**fresh, "melody": analysis["melody"]}), project_id))
+    return {"melody": analysis.get("melody")}
+
+
+@app.post("/projects/{project_id}/transpose")
+def transpose_project(project_id: str, payload: Transpose) -> dict:
+    """Move the backing (and guide) to `semitones` from the original key. Takes in the old key no longer fit."""
+    with database() as conn:
+        project = get_project(conn, project_id)
+        _ensure_not_busy(conn, project_id)
+        analysis = json.loads(project["analysis_json"] or "null")
+        files = conn.execute("SELECT * FROM assets WHERE project_id=? AND kind IN "
+                             "('backing','guide','backing_original','guide_original')", (project_id,)).fetchall()
+    if not analysis or not files:
+        raise HTTPException(status_code=409, detail="ניתוח השיר עוד לא הסתיים")
+    now_at = analysis.get("transpose", 0)
+    if payload.semitones == now_at:
+        return {"removed_recordings": 0, "project": read_project(project_id)}
+    folder = db.STORAGE_DIR / project_id
+    made: list[tuple] = []
+    try:
+        for row in files:  # always from the first file, so changing the key again does not wear the sound out
+            meta = json.loads(row["meta_json"] or "{}")
+            base = {"base": meta.get("base") or row["stored_name"], "base_key": meta.get("base_key", now_at)}
+            by = payload.semitones - base["base_key"]
+            name = base["base"]
+            if by:
+                name = f"{uuid.uuid4()}.wav"
+                made.append((row, name, base))
+                audio_io.save_wav(folder / name, transpose.audio(
+                    audio_io.load(folder / base["base"], mono=row["kind"].startswith("guide")), by))
+            else:
+                made.append((row, name, base))
+        with database() as conn:
+            _ensure_not_busy(conn, project_id)
+            for row, name, base in made:
+                conn.execute("UPDATE assets SET stored_name=?, size_bytes=?, content_type=?, meta_json=? WHERE id=?",
+                             (name, (folder / name).stat().st_size, "audio/wav" if name.endswith(".wav") else "audio/mpeg", json.dumps(base), row["id"]))
+            stale = conn.execute("SELECT * FROM assets WHERE project_id=? AND (kind='recording' OR kind LIKE 'out:%')",
+                                 (project_id,)).fetchall()
+            conn.execute("DELETE FROM assets WHERE project_id=? AND (kind='recording' OR kind LIKE 'out:%')", (project_id,))
+            conn.execute("UPDATE projects SET analysis_json=?, status='backing', updated_at=? WHERE id=?",
+                         (json.dumps(transpose.song(analysis, payload.semitones - now_at)), now(), project_id))
+    except Exception:
+        for _, name, base in made:
+            if name != base["base"]:
+                (folder / name).unlink(missing_ok=True)
+        raise
+    for row, name, base in made:  # the files of the previous key
+        if row["stored_name"] not in (base["base"], name):
+            _asset_file(row).unlink(missing_ok=True)
+    for row in stale:
+        path = _asset_file(row)
+        path.unlink(missing_ok=True)
+        if path.parent.name.startswith("render-"):
+            shutil.rmtree(path.parent, ignore_errors=True)
+    return {"removed_recordings": sum(1 for r in stale if r["kind"] == "recording"), "project": read_project(project_id)}
 
 
 # ---------- channels ----------
@@ -645,16 +915,18 @@ def _apply_arrangement(project_id: str, sections: list[dict], order: list[int]) 
                 conn.execute("UPDATE assets SET kind=? WHERE id=?", (f"{kind}_original", source_row["id"]))
             else:
                 for r in conn.execute("SELECT * FROM assets WHERE project_id=? AND kind=?", (project_id, kind)).fetchall():
-                    to_delete.append(_asset_file(r))
+                    to_delete += [_asset_file(r), tracks.first_file(r, folder)]
                 conn.execute("DELETE FROM assets WHERE project_id=? AND kind=?", (project_id, kind))
             asset_id = str(uuid.uuid4())
             path = folder / f"{asset_id}.wav"
             audio_io.save_wav(path, data)
             name = source_row["original_name"].replace(".wav", "") + " (עריכה).wav"
             conn.execute("""INSERT INTO assets(id,project_id,kind,original_name,stored_name,content_type,size_bytes,
-                            duration_seconds,sample_rate,channels,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                            duration_seconds,sample_rate,channels,created_at,meta_json)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                          (asset_id, project_id, kind, name, path.name, "audio/wav", path.stat().st_size,
-                          len(data) / 44100, 44100, 2 if data.ndim == 2 else 1, stamp))
+                          len(data) / 44100, 44100, 2 if data.ndim == 2 else 1, stamp,
+                          json.dumps({"base": path.name, "base_key": analysis.get("transpose", 0)})))
         # The timeline changed: earlier takes and results no longer line up with the music.
         stale = conn.execute("SELECT * FROM assets WHERE project_id=? AND (kind='recording' OR kind LIKE 'out:%')",
                              (project_id,)).fetchall()

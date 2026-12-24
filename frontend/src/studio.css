@@ -780,3 +780,89 @@ input:not([type='range']), select { background: rgba(8, 7, 22, 0.7); border-colo
 .nar-script textarea { padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: rgba(8, 7, 22, 0.7); color: var(--text); font: inherit; line-height: 1.8; }
 .nar-script textarea::placeholder { color: var(--muted); }
 .narrate > .primary.wide { margin-top: 18px; }
+
+/* ---------- copying by dragging ---------- */
+.clip-pick { cursor: grab; touch-action: none; height: 100%; align-items: center; flex-basis: 0; padding-inline: 3px; }
+.clip-pick + .clip-pick { border-inline-start: 1px dashed rgba(255, 255, 255, 0.45); }
+.clip-pick span { overflow: hidden; text-overflow: ellipsis; }
+.clip-pick.picked { background: rgba(255, 255, 255, 0.22); opacity: 1; }
+.clip.copy { border-style: dashed; background: color-mix(in srgb, var(--track) 28%, #0f0d22); }
+.ghost-clip { z-index: 2; justify-content: center; pointer-events: none; background: color-mix(in srgb, var(--track) 80%, transparent); box-shadow: 0 0 14px var(--track); }
+.fill-lane { position: relative; height: 54px; margin-block: 8px; border-radius: 10px; background: rgba(255, 255, 255, 0.04); }
+.fill-part {
+  position: absolute;
+  inset-block: 3px;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  overflow: hidden;
+  padding: 0 3px;
+  border-radius: 8px;
+  border: 1px solid var(--part);
+  background: color-mix(in srgb, var(--part) 42%, #0f0d22);
+  color: #fff;
+  font-size: 0.76rem;
+  white-space: nowrap;
+}
+button.fill-part { cursor: grab; touch-action: none; }
+.fill-part small { font-size: 0.66rem; opacity: 0.85; }
+.fill-part.idle { opacity: 0.28; }
+.fill-part.copy { border-style: dashed; background: color-mix(in srgb, var(--part) 20%, #0f0d22); }
+.fill-part.picked, .fill-part.over { box-shadow: 0 0 0 2px #fff; }
+.fill-part.dragging { z-index: 2; cursor: grabbing; opacity: 0.85; pointer-events: none; }
+.fill-picked { align-self: center; color: var(--muted); font-size: 0.86rem; }
+
+/* ---------- ideas for a second voice ---------- */
+.ideas-open { justify-self: start; }
+.ideas { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 16px; background: rgba(8, 7, 22, 0.5); }
+.ideas h3 { display: flex; align-items: center; gap: 8px; margin: 0; }
+.ideas p { margin: 0; }
+.ideas .range-actions .secondary { padding: 7px 12px; font-size: 0.85rem; }
+.ideas .secondary.on { border-color: transparent; background: var(--grad); color: #fff; }
+.ideas-advice { padding: 8px 12px; border-radius: 10px; background: rgba(139, 92, 246, 0.16); font-size: 0.9rem; }
+.ideas ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.ideas li { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); }
+.ideas li.on { background: rgba(139, 92, 246, 0.2); }
+.ideas li > div:not(.ideas-do) { flex: 1 1 200px; }
+.ideas li p, .ideas li small { color: var(--muted); font-size: 0.85rem; }
+.ideas em { margin-inline-start: 8px; padding: 1px 8px; border-radius: 99px; background: rgba(52, 211, 153, 0.18); color: var(--good); font-size: 0.75rem; font-style: normal; }
+.ideas-do { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* ---------- while waiting, and the singer's key ---------- */
+.waiting-layout { display: grid; gap: 18px; max-width: 720px; margin-inline: auto; }
+.waiting { display: grid; gap: 14px; }
+.process-panel + .waiting, .waiting-ready + .process-panel { margin-top: 18px; }
+.waiting .segmented button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.waiting .segmented svg { width: 16px; height: 16px; }
+.waiting-ready { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-color: var(--good); }
+.waiting-ready h2 { margin: 0; }
+.game { display: grid; gap: 12px; justify-items: center; text-align: center; }
+.game p { margin: 0; }
+.game .progress { width: min(320px, 100%); }
+.game-note { display: grid; place-items: center; min-width: 130px; height: 84px; padding-inline: 18px; border-radius: 20px; background: rgba(139, 92, 246, 0.18); font-size: 1.9rem; font-weight: 700; }
+.game-steps { display: flex; align-items: flex-end; gap: 6px; height: 60px; }
+.game-steps i { width: 18px; border-radius: 5px; background: rgba(255, 255, 255, 0.16); }
+.game-steps i.on { background: var(--grad); }
+.game-meter { position: relative; width: min(360px, 100%); height: 34px; border-radius: 99px; background: rgba(255, 255, 255, 0.07); }
+.game-goal { position: absolute; inset-block: 0; left: 42.8%; width: 14.4%; border-radius: 8px; background: rgba(52, 211, 153, 0.3); }
+.game-meter i { position: absolute; top: 5px; width: 24px; height: 24px; margin-left: -12px; border-radius: 50%; background: var(--warn); transition: left 0.08s linear; }
+.game-meter i.good { background: var(--good); }
+.song-key { display: grid; gap: 10px; }
+.song-key p { margin: 0; }
+.key-advice { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-radius: 12px; background: rgba(139, 92, 246, 0.16); }
+
+/* ---------- the original singer in the headphones ---------- */
+.singer-guide { display: grid; gap: 10px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 14px; background: rgba(8, 7, 22, 0.5); }
+.singer-guide.on { border-color: rgba(139, 92, 246, 0.7); background: rgba(139, 92, 246, 0.14); }
+.singer-guide .toggle span { display: grid; gap: 2px; }
+.singer-guide small { color: var(--muted); font-size: 0.82rem; }
+
+/* ---------- naming parts and cutting recordings ---------- */
+.part-marker { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.part-marker > span { display: inline-flex; align-items: center; gap: 6px; margin-inline-end: 6px; color: var(--muted); font-size: 0.9rem; }
+.part-marker svg { width: 16px; height: 16px; }
+.part-marker button { padding: 5px 12px; border: 1px solid var(--part); border-radius: 99px; background: color-mix(in srgb, var(--part) 18%, transparent); color: #fff; font-size: 0.85rem; }
+.part-marker button:not(:disabled):hover, .part-marker button[aria-pressed='true'] { background: color-mix(in srgb, var(--part) 60%, transparent); }
+.part-marker button:disabled { opacity: 0.45; }
+.cut-bar { align-items: center; gap: 8px; }
+.cut-bar .secondary { padding: 7px 12px; font-size: 0.85rem; }

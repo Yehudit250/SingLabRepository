@@ -62,10 +62,17 @@ def clip(row) -> dict:
     meta = json.loads(row["meta_json"] or "{}")
     hint = float(meta.get("hint_ms", 0))
     play_from = float(meta.get("play_from", 0))
-    recorded_to = play_from + float(row["duration_seconds"] or 0) - hint / 1000
+    moved = float(meta.get("moved", 0))  # a copy: how far it is from where it was really sung
+    recorded_to = play_from + moved + float(row["duration_seconds"] or 0) - hint / 1000
     end = meta.get("end")
-    return {"track": meta.get("track"), "hint_ms": hint, "play_from": play_from,
+    # Pieces and copies of one recording share its `source`: the same sound, checked and cleaned once.
+    return {"track": meta.get("track"), "source": meta.get("source") or row["id"], "hint_ms": hint, "play_from": play_from, "moved": moved,
             "start": float(meta.get("start", 0)), "end": min(float(end), recorded_to) if end is not None else recorded_to}
+
+
+def first_file(row, folder):
+    """The file of a backing or guide in the key it was uploaded in (see `transpose` in main.py)."""
+    return folder / (json.loads(row["meta_json"] or "{}").get("base") or row["stored_name"])
 
 
 def migrate(conn) -> None:

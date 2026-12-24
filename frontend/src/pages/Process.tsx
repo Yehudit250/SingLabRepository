@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { AlertTriangle, Check, Mic, RotateCcw } from 'lucide-react'
 import { api, pollJob, postJson, type Job, type ProjectDetail } from '../api'
 import { Header, Spinner, Stepper } from '../components'
+import { WaitingRoom } from '../waiting'
 
 const STAGES: [string, string][] = [
   ['בדיקת איכות', 'בדיקת איכות ההקלטה'],
@@ -35,6 +36,8 @@ export default function Process() {
   const nav = useNavigate()
   const [job, setJob] = useState<Job | null>(null)
   const [error, setError] = useState('')
+  const [ready, setReady] = useState(false)
+  const [practising, setPractising] = useState(false)
   const jobPromise = useRef<Promise<Job> | null>(null)
 
   useEffect(() => {
@@ -52,7 +55,7 @@ export default function Process() {
       try {
         const current = await jobPromise.current!
         const done = await pollJob(current.id, setJob, abort.signal)
-        if (done.status === 'completed') setTimeout(() => nav(`/project/${id}/result`), 700)
+        if (done.status === 'completed') setTimeout(() => setReady(true), 700)
       } catch (e) {
         if ((e as Error).name !== 'AbortError') setError((e as Error).message)
       }
@@ -60,6 +63,9 @@ export default function Process() {
     void run()
     return () => abort.abort()
   }, [id, nav])
+
+  // Not in the middle of an activity: then the user decides when to go on.
+  useEffect(() => { if (ready && !practising) nav(`/project/${id}/result`) }, [ready, practising, nav, id])
 
   const current = stageIndex(job?.message ?? null)
   const quality = job?.status === 'rejected' ? job.result?.quality : null
@@ -87,6 +93,13 @@ export default function Process() {
             <button className="primary" onClick={() => location.reload()}><RotateCcw />ניסיון חוזר</button>
           </section>
         ) : (
+          <>
+          {ready && (
+            <section className="panel waiting-ready" role="status">
+              <h2>השיר מוכן!</h2>
+              <button className="primary" onClick={() => setPractising(false)}>לתוצאה</button>
+            </section>
+          )}
           <section className="panel process-panel">
             <div className="progress big"><span style={{ width: `${(job?.progress ?? 0) * 100}%` }} /></div>
             <p className="process-message">{job?.message ?? 'מתחילים…'}</p>
@@ -97,6 +110,8 @@ export default function Process() {
               </div>
             ))}
           </section>
+          <WaitingRoom onBusy={setPractising} />
+          </>
         )}
       </div>
     </>

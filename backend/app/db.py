@@ -24,6 +24,7 @@ SUPABASE_DB_PASSWORD = os.environ.get("SUPABASE_DB_PASSWORD", "").strip()
 # A schema of our own: Supabase's public web API serves only the `public` schema, so these tables are
 # never reachable with the project's publishable key, and cannot clash with other tables in the project.
 PG_SCHEMA = "singlab"
+INTERRUPTED = "interrupted:"  # in the error of a job that a restart cut off, with how many times
 
 log = logging.getLogger("uvicorn.error")
 _pool = None
@@ -254,10 +255,14 @@ def initialize_database() -> None:
         tracks.migrate(conn)
         # Older versions stored the backing track as kind 'upload'.
         conn.execute("UPDATE assets SET kind='backing' WHERE kind='upload'")
-        # Jobs interrupted by a server restart can never finish.
+        # Jobs interrupted by a server restart start over (worker.start). A job that was cut off again and again
+        # is given up: it may be the reason that the server stops.
         conn.execute("UPDATE jobs SET status='failed', error='השרת הופעל מחדש באמצע העיבוד' "
-                     "WHERE status IN ('queued','running')")
+                     "WHERE status='running' AND error=?", (INTERRUPTED + "2",))
+        conn.execute("UPDATE jobs SET error=CASE WHEN error=? THEN ? ELSE ? END, status='queued', progress=0 "
+                     "WHERE status='running'", (INTERRUPTED + "1", INTERRUPTED + "2", INTERRUPTED + "1"))
         conn.execute("UPDATE projects SET status=CASE WHEN EXISTS (SELECT 1 FROM assets a WHERE a.project_id=projects.id "
-                     "AND a.kind='out:mix') THEN 'ready' ELSE 'recorded' END WHERE status='processing'")
+                     "AND a.kind='out:mix') THEN 'ready' ELSE 'recorded' END WHERE status='processing' "
+                     "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.project_id=projects.id AND j.status='queued')")
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
     log.info("Database: %s", "Supabase" if SUPABASE_DB_URL else f"local file {DB_PATH}")

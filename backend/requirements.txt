@@ -8,3 +8,8 @@ numpy>=1.26
 scipy>=1.11
 soundfile>=0.12
 lameenc>=1.7
+# Voice separation on this computer. The extra index holds the small build without graphics-card support.
+--extra-index-url https://download.pytorch.org/whl/cpu
+demucs>=4.1,<5
+# Another key for the backing track, without changing its tempo.
+python-stretch>=0.3.1

@@ -1,4 +1,4 @@
-"""Server-side processing queue: heavy DSP runs here, one job at a time, never in the request."""
+"""Server-side processing queue: heavy DSP runs here, one long job at a time, never in the request."""
 
 import json
 import logging
@@ -12,10 +12,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import db, tracks
-from .dsp import analysis as song_analysis, audio_io, narration, pipeline, separation, structure, vocal_entry
+from .dsp import analysis as song_analysis, audio_io, narration, pipeline, separation, separation_model, structure, vocal_entry
 
 log = logging.getLogger("singlab.worker")
-_queue: "queue.Queue[tuple[str, str]]" = queue.Queue()
+_queue: "queue.Queue[tuple[str, str]]" = queue.Queue()  # long work, one at a time
+_quick: "queue.Queue[tuple[str, str]]" = queue.Queue()  # seconds each: they do not wait behind a separation
+QUICK = ("analysis", "remix")
 _started = False
 MAX_NARRATION_SECONDS = float(os.environ.get("SINGLAB_MAX_NARRATION_SECONDS", 900))
 
@@ -25,7 +27,9 @@ def now() -> str:
 
 
 def enqueue(job_id: str) -> None:
-    _queue.put(("job", job_id))
+    with db.connection() as conn:
+        row = conn.execute("SELECT kind FROM jobs WHERE id=?", (job_id,)).fetchone()
+    (_quick if row and row["kind"] in QUICK else _queue).put(("job", job_id))
 
 
 def queue_position(job_id: str) -> int:
@@ -57,6 +61,15 @@ def _run_analysis(job, conn_rows) -> dict:
     return {"analysis": result}
 
 
+def _separate(path, progress) -> tuple[dict, str]:
+    """-> the parts, and which engine made them: "model", or the weaker "classic" when the model cannot run."""
+    try:
+        return separation_model.separate(path, progress, db.DATA_DIR / "models"), "model"
+    except Exception:  # noqa: BLE001 - not installed, no internet for the first download, not enough memory...
+        log.error("the separation model failed, using plain signal processing: %s", traceback.format_exc())
+        return separation.separate(path, progress), "classic"
+
+
 def _run_separate(job, rows) -> dict:
     """Full song in -> backing track + guide vocal + key/chords/tempo + when to start singing."""
     project_id = job["project_id"]
@@ -68,7 +81,7 @@ def _run_separate(job, rows) -> dict:
     def progress(p: float) -> None:
         _update(job["id"], progress=round(0.05 + 0.8 * p, 3), message="מפרידים את השירה מהנגינה")
 
-    stems = separation.separate(_asset_path(source), progress)
+    stems, engine = _separate(_asset_path(source), progress)
     _update(job["id"], progress=0.87, message="זיהוי סולם, אקורדים וקצב")
     backing_mono = stems["backing"].mean(axis=1)
     result = song_analysis.analyze_backing(backing_mono)
@@ -76,7 +89,7 @@ def _run_separate(job, rows) -> dict:
     result["vocal_entry"] = vocal_entry.find_entries(stems["words"], result["tempo"]["beats"])
     _update(job["id"], progress=0.97, message="מזהים בתים ופזמונים")
     result["structure"] = structure.detect(backing_mono, result, stems["words"])
-    result["source"] = {"name": source["original_name"], "stereo": stems["stereo"]}
+    result["source"] = {"name": source["original_name"], "stereo": stems["stereo"], "engine": engine}
 
     folder = db.STORAGE_DIR / project_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -105,6 +118,7 @@ def _run_separate(job, rows) -> dict:
     _asset_path(source).unlink(missing_ok=True)
     for row in old:
         _asset_path(row).unlink(missing_ok=True)
+        tracks.first_file(row, folder).unlink(missing_ok=True)
     return {"analysis": result, "outputs": ids}
 
 
@@ -264,7 +278,7 @@ def _run(job_id: str) -> None:
     try:
         result = runners[job["kind"]](job, rows)
         status = "rejected" if result.get("rejected") else "completed"
-        _update(job_id, status=status, progress=1.0, message="הסתיים", result_json=json.dumps(result),
+        _update(job_id, status=status, progress=1.0, message="הסתיים", error=None, result_json=json.dumps(result),
                 compute_seconds=round(time.perf_counter() - start, 2))
     except Exception as exc:  # noqa: BLE001 - every failure must reach the user
         log.error("job %s failed: %s", job_id, traceback.format_exc())
@@ -289,9 +303,9 @@ def _friendly_error(exc: Exception) -> str:
     return text
 
 
-def _loop() -> None:
+def _loop(waiting: "queue.Queue[tuple[str, str]]") -> None:
     while True:
-        _, job_id = _queue.get()
+        _, job_id = waiting.get()
         try:
             _run(job_id)
         except Exception:  # noqa: BLE001 - the worker must survive anything (e.g. a full disk)
@@ -301,7 +315,7 @@ def _loop() -> None:
             except Exception:  # noqa: BLE001
                 pass  # the database itself cannot be written; startup marks the job as failed
         finally:
-            _queue.task_done()
+            waiting.task_done()
 
 
 def purge_expired(retention_days: float) -> int:
@@ -334,5 +348,10 @@ def start(retention_days: float) -> None:
     if _started:
         return
     _started = True
-    threading.Thread(target=_loop, name="singlab-worker", daemon=True).start()
+    with db.connection() as conn:  # waiting, or cut off by a restart
+        waiting = conn.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY created_at").fetchall()
+    for row in waiting:
+        enqueue(row["id"])
+    threading.Thread(target=_loop, args=(_queue,), name="singlab-worker", daemon=True).start()
+    threading.Thread(target=_loop, args=(_quick,), name="singlab-quick", daemon=True).start()
     threading.Thread(target=_janitor, args=(retention_days,), name="singlab-janitor", daemon=True).start()
